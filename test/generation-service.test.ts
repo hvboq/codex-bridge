@@ -170,6 +170,79 @@ test('separates Chat instructions from sanitized App Server history items', asyn
   assert.deepEqual(runner.resolvedModels, ['gpt-5.6-luna']);
 });
 
+test('preserves validated PocketRisu message names as sanitized speaker text', async () => {
+  const service = new GenerationService(testConfig(), new GenerationFakeRunner());
+
+  const prepared = await service.prepareChat([
+    { role: 'user', content: 'Earlier question', name: 'pocket_user' },
+    { role: 'assistant', content: 'Earlier answer', name: 'pocket_character' },
+    { role: 'user', content: 'Next question', name: 'pocket_user' },
+  ]);
+
+  assert.deepEqual(prepared.messages, [
+    { role: 'user', content: 'Earlier question', name: 'pocket_user' },
+    { role: 'assistant', content: 'Earlier answer', name: 'pocket_character' },
+    { role: 'user', content: 'Next question', name: 'pocket_user' },
+  ]);
+  assert.deepEqual(prepared.historyItems, [
+    {
+      type: 'message',
+      role: 'user',
+      content: [{ type: 'input_text', text: '[speaker: pocket_user]\nEarlier question' }],
+    },
+    {
+      type: 'message',
+      role: 'assistant',
+      content: [{ type: 'output_text', text: '[speaker: pocket_character]\nEarlier answer' }],
+    },
+  ]);
+  assert.equal(prepared.input, '[speaker: pocket_user]\nNext question');
+});
+
+test('rejects unsafe OpenAI message names at the compatibility boundary', async () => {
+  const service = new GenerationService(testConfig(), new GenerationFakeRunner());
+  const invalidNames: unknown[] = ['', 'bad name', '한글이름', 'a'.repeat(65), 42];
+
+  for (const name of invalidNames) {
+    await assert.rejects(
+      service.prepareChat([{ role: 'user', content: 'Question', name }]),
+      (error: unknown) =>
+        error instanceof InputError && /name must contain 1-64 ASCII letters/i.test(error.message),
+    );
+  }
+});
+
+test('accepts PocketRisu trailing instructions after the final user message', async () => {
+  const service = new GenerationService(testConfig(), new GenerationFakeRunner());
+
+  const prepared = await service.prepareChat([
+    { role: 'system', content: 'Base rules' },
+    { role: 'user', content: 'Earlier question', name: 'pocket_user' },
+    { role: 'assistant', content: 'Earlier answer', name: 'pocket_character' },
+    { role: 'user', content: 'Latest question', name: 'pocket_user' },
+    { role: 'system', content: 'Trailing generation rule one' },
+    { role: 'system', content: 'Trailing generation rule two' },
+  ]);
+
+  assert.equal(prepared.input, '[speaker: pocket_user]\nLatest question');
+  assert.equal(
+    prepared.systemInstructions,
+    'Base rules\n\nTrailing generation rule one\n\nTrailing generation rule two',
+  );
+  assert.deepEqual(prepared.historyItems, [
+    {
+      type: 'message',
+      role: 'user',
+      content: [{ type: 'input_text', text: '[speaker: pocket_user]\nEarlier question' }],
+    },
+    {
+      type: 'message',
+      role: 'assistant',
+      content: [{ type: 'output_text', text: '[speaker: pocket_character]\nEarlier answer' }],
+    },
+  ]);
+});
+
 test('separates Responses instructions from sanitized App Server history', async () => {
   const runner = new GenerationFakeRunner();
   const service = new GenerationService(testConfig(), runner);
@@ -270,7 +343,6 @@ test('rejects unsupported content, roles, response items, instructions, and mode
     { messages: [{ role: 'user', content: [{ type: 'image_url', image_url: 'x' }] }] },
     { messages: [{ role: 'user', content: [] }] },
     { messages: [{ role: 'user', content: [{ type: 'text', text: 1 }] }] },
-    { messages: [{ role: 'user', content: 'Hello', name: 'named-user' }] },
     { messages: [{ role: 'user', content: 'Hello' }], model: 42 },
     { messages: [{ role: 'user', content: 'Hello' }], model: '   ' },
   ];

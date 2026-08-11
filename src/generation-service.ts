@@ -27,6 +27,7 @@ export type GenerationRunOptions = TextRunOptions;
 
 const MESSAGE_ROLES = new Set(['system', 'developer', 'user', 'assistant']);
 const TEXT_PART_TYPES = new Set(['text', 'input_text', 'output_text']);
+const MESSAGE_NAME_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const REASONING_EFFORTS = new Set([
   'none',
   'minimal',
@@ -137,19 +138,31 @@ export class GenerationService {
       this.config.reasoningEffort,
       reasoning,
     );
-    const finalMessage = messages.at(-1);
-    if (!finalMessage || finalMessage.role !== 'user' || typeof finalMessage.content !== 'string') {
+    let finalUserIndex = -1;
+    for (let index = messages.length - 1; index >= 0; index -= 1) {
+      if (messages[index]?.role === 'user') {
+        finalUserIndex = index;
+        break;
+      }
+    }
+    const finalMessage = messages[finalUserIndex];
+    const trailingMessages = messages.slice(finalUserIndex + 1);
+    if (
+      !finalMessage ||
+      typeof finalMessage.content !== 'string' ||
+      trailingMessages.some((message) => message.role === 'user' || message.role === 'assistant')
+    ) {
       throw new InputError('The final message must be a user text message');
     }
-    const priorMessages = messages.slice(0, -1);
-    const systemInstructions = combineRoleInstructions(priorMessages, 'system');
-    const developerInstructions = combineRoleInstructions(priorMessages, 'developer');
+    const priorMessages = messages.slice(0, finalUserIndex);
+    const systemInstructions = combineRoleInstructions(messages, 'system');
+    const developerInstructions = combineRoleInstructions(messages, 'developer');
     return {
       ...(developerInstructions !== undefined ? { developerInstructions } : {}),
       historyItems: priorMessages
         .filter((message) => message.role === 'user' || message.role === 'assistant')
         .map(toHistoryItem),
-      input: finalMessage.content,
+      input: renderMessageContent(finalMessage),
       messages,
       model,
       reasoningEffort: resolvedReasoning.effort,
@@ -331,7 +344,12 @@ function normalizeMessage(raw: Record<string, unknown>, field: string): ChatMess
   const content = normalizeContent(raw.content, field + '.content');
   const message: ChatMessage = { role: raw.role, content };
   if (raw.name !== undefined) {
-    throw new InputError(field + '.name is not supported');
+    if (typeof raw.name !== 'string' || !MESSAGE_NAME_PATTERN.test(raw.name)) {
+      throw new InputError(
+        field + '.name must contain 1-64 ASCII letters, digits, underscores, or hyphens',
+      );
+    }
+    message.name = raw.name;
   }
   return message;
 }
@@ -344,10 +362,17 @@ function toHistoryItem(message: ChatMessage): Record<string, unknown> {
     content: [
       {
         type: assistant ? 'output_text' : 'input_text',
-        text: message.content,
+        text: renderMessageContent(message),
       },
     ],
   };
+}
+
+function renderMessageContent(message: ChatMessage): string {
+  const content = message.content as string;
+  return typeof message.name === 'string'
+    ? '[speaker: ' + message.name + ']\n' + content
+    : content;
 }
 
 function combineRoleInstructions(
@@ -356,7 +381,7 @@ function combineRoleInstructions(
 ): string | undefined {
   const instructions = messages
     .filter((message) => message.role === role)
-    .map((message) => message.content)
+    .map(renderMessageContent)
     .filter((content): content is string => typeof content === 'string' && content.length > 0);
   return instructions.length > 0 ? instructions.join('\n\n') : undefined;
 }

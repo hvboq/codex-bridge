@@ -156,6 +156,8 @@ Luna의 `사용자 정의 system prompt`는 Chat의 system 메시지로 받아 �
 
 Luna의 `reasoning effort` 스위치와 `thinking.type`도 지원합니다. Luna 설정에 들어 있는 `xhign` 오타는 `xhigh`로 정규화합니다. `thinking.type=enabled`는 지정한 effort 또는 브리지 전역 기본값을 사용하고, `disabled`는 선택 모델이 완전 비활성화를 제공하지 않을 경우 지원되는 최저 단계로 내려갑니다. 전역 기본값의 `none`/`minimal`도 같은 방식으로 호환되지만, 요청에서 명시한 표준 effort가 선택 모델에서 지원되지 않으면 400을 반환합니다. fallback 시 `X-Codex-Bridge-Reasoning-Fallback` 헤더에 `none->low` 같은 실제 값을 표시합니다. `thinking.type=disabled`와 별도 effort가 함께 오면 disabled가 우선하고, `enabled`와 `none` 조합은 모순된 요청으로 거부합니다.
 
+PocketRisu의 OpenAI 호환 프리셋도 지원합니다. `user`/`assistant` 메시지의 OpenAI `name`은 1~64자의 안전한 ASCII 이름만 허용한 뒤 speaker 표기로 변환하며, 마지막 `user` 뒤에 붙는 `system`/`developer` 메시지는 생성 지시로 처리합니다. 임의 필드는 Codex App Server history에 그대로 전달하지 않습니다.
+
 번역 정확성과 게임 문자열 보존이 중요하면 전용 API를 권장합니다.
 
 ```http
