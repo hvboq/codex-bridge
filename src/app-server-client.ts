@@ -98,6 +98,10 @@ const MODEL_CACHE_TTL_MS = 60_000;
 const GPT_56_MODEL_PATTERN = /^gpt-5\.6(?:-|$)/i;
 const DEFAULT_MODEL_ALIASES = new Set(['codex-bridge', 'codex-translator']);
 
+export function appServerStartupTimeoutMs(requestTimeoutMs: number): number {
+  return Math.max(20_000, requestTimeoutMs);
+}
+
 export class CodexAppServerClient implements StructuredRunner {
   private child: ChildProcessWithoutNullStreams | null = null;
   private lineReader: readline.Interface | null = null;
@@ -401,6 +405,7 @@ export class CodexAppServerClient implements StructuredRunner {
       );
     });
 
+    const startupTimeoutMs = appServerStartupTimeoutMs(this.config.requestTimeoutMs);
     await this.requestRaw(
       'initialize',
       {
@@ -413,14 +418,14 @@ export class CodexAppServerClient implements StructuredRunner {
           experimentalApi: false,
         },
       },
-      20_000,
+      startupTimeoutMs,
     );
     this.notify('initialized', {});
 
     const account = await this.requestRaw<{
       account: { type?: string; planType?: string | null } | null;
       requiresOpenaiAuth: boolean;
-    }>('account/read', { refreshToken: false }, 20_000);
+    }>('account/read', { refreshToken: false }, startupTimeoutMs);
     const authMode = account.account?.type ?? null;
     const ready = account.requiresOpenaiAuth ? account.account !== null : true;
     this.status = {

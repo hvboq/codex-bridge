@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  appServerStartupTimeoutMs,
   assertReasoningEffortSupported,
   CodexAppServerClient,
   collectGpt56ModelCatalog,
@@ -377,6 +378,11 @@ test('does not mark a request ready when sanitized history injection fails', asy
   assert.equal(ready, false);
   assert.deepEqual(calls, ['thread/start', 'thread/inject_items', 'thread/unsubscribe']);
   assert.equal(calls.includes('turn/start'), false);
+});
+
+test('allows slow App Server startup to use the configured request timeout', () => {
+  assert.equal(appServerStartupTimeoutMs(10_000), 20_000);
+  assert.equal(appServerStartupTimeoutMs(180_000), 180_000);
 });
 
 function clientConfig(overrides: Partial<AppConfig> = {}): AppConfig {
