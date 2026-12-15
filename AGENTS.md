@@ -70,7 +70,7 @@ npm.cmd run dev
 
 ## Coding and tests
 
-- Keep TypeScript strict, ESM/NodeNext, Node.js 18+, `.js` local import specifiers, and `noUncheckedIndexedAccess`.
+- Keep TypeScript strict, ESM/NodeNext, Node.js 24+, `.js` local import specifiers, and `noUncheckedIndexedAccess`.
 - Keep HTTP validation at the boundary and use `InputError` for client errors.
 - Reconstruct sanitized App Server history items; never forward arbitrary client-supplied Responses items.
 - Inject `StructuredRunner` fakes in unit tests; offline tests must not require login or network.
