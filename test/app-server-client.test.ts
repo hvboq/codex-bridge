@@ -463,7 +463,7 @@ test('declines all App Server approval/elicitation/tool-input requests and rejec
 
   assert.deepEqual(sent, [
     { id: 1, result: { decision: 'decline' } },
-    { id: 2, result: { permissions: [], scope: 'turn' } },
+    { id: 2, result: { permissions: {}, scope: 'turn' } },
     { id: 3, result: { action: 'decline', content: null } },
     { id: 4, result: { answers: {} } },
     { id: 5, error: { code: -32601, message: 'Client does not support unknown/serverMethod' } },
@@ -484,6 +484,298 @@ test('sanitizes getStatus errors when App Server startup fails', async () => {
   assert.doesNotMatch(status.error ?? '', /secret-abc|alice|auth\.json/);
   assert.match(status.error ?? '', /\[REDACTED\]/);
   assert.match(status.error ?? '', /\[path\]/);
+});
+
+test('passes threadId and turnId to turn/interrupt on abort, timeout, and delta failure', async () => {
+  const selected = normalizeGpt56Models(RAW_MODELS)[0];
+  assert.ok(selected);
+  const model = selected as CodexModel;
+
+  // 1) Abort after turn/start returns turn.id -> sends turn/interrupt once with threadId + turnId
+  {
+    const client = new CodexAppServerClient(clientConfig(), () => undefined);
+    client.resolveModel = async () => model;
+    const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const harness = client as unknown as {
+      request(method: string, params: Record<string, unknown>, timeoutMs: number): Promise<unknown>;
+    };
+    const abortController = new AbortController();
+    harness.request = async (method, params) => {
+      calls.push({ method, params });
+      if (method === 'thread/start') {
+        return { thread: { id: 'thread-abort' } };
+      }
+      if (method === 'turn/start') {
+        queueMicrotask(() => abortController.abort());
+        return { turn: { id: 'turn-abort-1' } };
+      }
+      return {};
+    };
+
+    await assert.rejects(
+      client.runText(
+        'Hello',
+        { id: model.id, model: model.model },
+        { signal: abortController.signal },
+      ),
+      /cancelled/,
+    );
+    const interrupts = calls.filter((call) => call.method === 'turn/interrupt');
+    assert.deepEqual(interrupts, [
+      { method: 'turn/interrupt', params: { threadId: 'thread-abort', turnId: 'turn-abort-1' } },
+    ]);
+    assert.ok(calls.some((call) => call.method === 'thread/unsubscribe'));
+  }
+
+  // 2) Abort while turn/start is in flight -> rejects promptly and interrupts once turnId resolves
+  {
+    const client = new CodexAppServerClient(clientConfig(), () => undefined);
+    client.resolveModel = async () => model;
+    const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    let resolveTurnStart!: (value: unknown) => void;
+    const turnStartPending = new Promise((resolve) => {
+      resolveTurnStart = resolve;
+    });
+    const harness = client as unknown as {
+      request(method: string, params: Record<string, unknown>, timeoutMs: number): Promise<unknown>;
+    };
+    const abortController = new AbortController();
+    harness.request = async (method, params) => {
+      calls.push({ method, params });
+      if (method === 'thread/start') {
+        return { thread: { id: 'thread-inflight' } };
+      }
+      if (method === 'turn/start') {
+        queueMicrotask(() => abortController.abort());
+        return turnStartPending;
+      }
+      return {};
+    };
+
+    await assert.rejects(
+      client.runText(
+        'Hello',
+        { id: model.id, model: model.model },
+        { signal: abortController.signal },
+      ),
+      /cancelled/,
+    );
+    assert.equal(calls.filter((call) => call.method === 'turn/interrupt').length, 0);
+
+    resolveTurnStart({ turn: { id: 'turn-late-1' } });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const interrupts = calls.filter((call) => call.method === 'turn/interrupt');
+    assert.deepEqual(interrupts, [
+      { method: 'turn/interrupt', params: { threadId: 'thread-inflight', turnId: 'turn-late-1' } },
+    ]);
+  }
+
+  // 3) onDelta throws after turn/started delivers turnId -> interrupts once with turnId
+  {
+    const client = new CodexAppServerClient(clientConfig(), () => undefined);
+    client.resolveModel = async () => model;
+    const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const harness = client as unknown as {
+      request(method: string, params: Record<string, unknown>, timeoutMs: number): Promise<unknown>;
+      handleNotification(method: string, params: Record<string, unknown>): void;
+    };
+    harness.request = async (method, params) => {
+      calls.push({ method, params });
+      if (method === 'thread/start') {
+        return { thread: { id: 'thread-delta' } };
+      }
+      if (method === 'turn/start') {
+        queueMicrotask(() => {
+          harness.handleNotification('turn/started', {
+            threadId: 'thread-delta',
+            turn: { id: 'turn-delta-1' },
+          });
+          harness.handleNotification('item/started', {
+            threadId: 'thread-delta',
+            turnId: 'turn-delta-1',
+            item: { type: 'agentMessage', id: 'msg-1', phase: 'final_answer' },
+          });
+          harness.handleNotification('item/agentMessage/delta', {
+            threadId: 'thread-delta',
+            turnId: 'turn-delta-1',
+            itemId: 'msg-1',
+            delta: 'boom',
+          });
+        });
+        return { turn: { id: 'turn-delta-1' } };
+      }
+      return {};
+    };
+
+    await assert.rejects(
+      client.runText(
+        'Hello',
+        { id: model.id, model: model.model },
+        {
+          onDelta: () => {
+            throw new Error('delta failure');
+          },
+        },
+      ),
+      /delta failure/,
+    );
+    const interrupts = calls.filter((call) => call.method === 'turn/interrupt');
+    assert.deepEqual(interrupts, [
+      { method: 'turn/interrupt', params: { threadId: 'thread-delta', turnId: 'turn-delta-1' } },
+    ]);
+  }
+
+  // 4) Request timeout -> interrupts once with threadId + turnId
+  {
+    const client = new CodexAppServerClient(
+      clientConfig({ requestTimeoutMs: 25 }),
+      () => undefined,
+    );
+    client.resolveModel = async () => model;
+    const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const harness = client as unknown as {
+      request(method: string, params: Record<string, unknown>, timeoutMs: number): Promise<unknown>;
+    };
+    harness.request = async (method, params) => {
+      calls.push({ method, params });
+      if (method === 'thread/start') {
+        return { thread: { id: 'thread-timeout' } };
+      }
+      if (method === 'turn/start') {
+        return { turn: { id: 'turn-timeout-1' } };
+      }
+      return {};
+    };
+
+    await assert.rejects(
+      client.runText('Hello', { id: model.id, model: model.model }),
+      /timed out/,
+    );
+    const interrupts = calls.filter((call) => call.method === 'turn/interrupt');
+    assert.deepEqual(interrupts, [
+      {
+        method: 'turn/interrupt',
+        params: { threadId: 'thread-timeout', turnId: 'turn-timeout-1' },
+      },
+    ]);
+  }
+
+  // 5) Abort during thread/inject_items skips onReady and turn/start cleanly
+  {
+    const client = new CodexAppServerClient(clientConfig(), () => undefined);
+    client.resolveModel = async () => model;
+    const calls: string[] = [];
+    const abortController = new AbortController();
+    const harness = client as unknown as {
+      request(method: string, params: Record<string, unknown>, timeoutMs: number): Promise<unknown>;
+    };
+    harness.request = async (method) => {
+      calls.push(method);
+      if (method === 'thread/start') {
+        return { thread: { id: 'thread-inject-abort' } };
+      }
+      if (method === 'thread/inject_items') {
+        abortController.abort();
+        return {};
+      }
+      return {};
+    };
+    let ready = false;
+    await assert.rejects(
+      client.runText(
+        'Hello',
+        { id: model.id, model: model.model },
+        {
+          signal: abortController.signal,
+          historyItems: [
+            {
+              type: 'message',
+              role: 'user',
+              content: [{ type: 'input_text', text: 'Earlier' }],
+            },
+          ],
+          onReady: () => {
+            ready = true;
+          },
+        },
+      ),
+      /cancelled/,
+    );
+    assert.equal(ready, false);
+    assert.deepEqual(calls, ['thread/start', 'thread/inject_items', 'thread/unsubscribe']);
+  }
+});
+
+test('replies to item/permissions/requestApproval with an object profile and handles closed stdin', () => {
+  const logs: string[] = [];
+  const client = new CodexAppServerClient(clientConfig(), (message) => logs.push(message));
+  const sent: unknown[] = [];
+  const harness = client as unknown as {
+    send(message: unknown): void;
+    handleLine(line: string): void;
+  };
+  harness.send = (message) => sent.push(message);
+
+  harness.handleLine(
+    JSON.stringify({ id: 'req-perm-1', method: 'item/permissions/requestApproval', params: {} }),
+  );
+  assert.deepEqual(sent, [
+    {
+      id: 'req-perm-1',
+      result: { permissions: {}, scope: 'turn' },
+    },
+  ]);
+
+  const disconnected = new CodexAppServerClient(clientConfig(), (message) => logs.push(message));
+  const disconnectedHarness = disconnected as unknown as {
+    handleLine(line: string): void;
+  };
+  assert.doesNotThrow(() => {
+    disconnectedHarness.handleLine(
+      JSON.stringify({ id: 9, method: 'item/commandExecution/requestApproval', params: {} }),
+    );
+  });
+  assert.ok(logs.some((entry) => /Failed to reply to server request/i.test(entry)));
+});
+
+test('does not let a failed startup clobber a subsequent startup retry', async () => {
+  const client = new CodexAppServerClient(clientConfig(), () => undefined);
+  let attempts = 0;
+  let releaseFirstReject!: () => void;
+  const firstChild = { killed: false, kill() { this.killed = true; } };
+  const secondChild = { killed: false, kill() { this.killed = true; } };
+
+  const harness = client as unknown as {
+    child: unknown;
+    startPromise: Promise<void> | null;
+    ensureStarted(): Promise<void>;
+    startInternal(): Promise<void>;
+    handleExit(error: Error, child: unknown): void;
+  };
+
+  harness.startInternal = async () => {
+    attempts += 1;
+    if (attempts === 1) {
+      harness.child = firstChild;
+      await new Promise<void>((resolve) => {
+        releaseFirstReject = resolve;
+      });
+      throw new Error('first startup failed');
+    }
+    harness.child = secondChild;
+  };
+
+  const first = harness.ensureStarted();
+  harness.handleExit(new Error('first child exited'), firstChild);
+  // Startup is still owned by `first` until its finally block finishes
+  assert.notEqual(harness.startPromise, null);
+  releaseFirstReject();
+  await assert.rejects(first, /first startup failed/);
+  assert.equal(harness.startPromise, null);
+
+  await harness.ensureStarted();
+  assert.equal(harness.child, secondChild);
+  assert.equal(secondChild.killed, false);
 });
 
 function clientConfig(overrides: Partial<AppConfig> = {}): AppConfig {

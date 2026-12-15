@@ -6,8 +6,8 @@ import test from 'node:test';
 import { UnsupportedModelError, type StructuredRunner } from '../src/app-server-client.js';
 import { TranslationCache } from '../src/cache.js';
 import type { AppConfig } from '../src/config.js';
-import { InputError, TranslationService } from '../src/translation-service.js';
 import { protectPlaceholders, restorePlaceholders } from '../src/placeholders.js';
+import { InputError, TranslationService } from '../src/translation-service.js';
 import type { CodexModel, CodexModelSelection } from '../src/types.js';
 
 const TEST_MODELS: CodexModel[] = [
@@ -158,6 +158,35 @@ test('protects and restores game formatting tokens', async () => {
   assert.match(runner.calls[0]?.prompt ?? '', /__CXPH_/);
 });
 
+test('preserves placeholders containing dollar replacement sequences', async () => {
+  const inputs = [
+    "Cost: %1$'d gold",
+    '[price=$$100] {reward:$$50}',
+    'Hello {fmt:$`} world',
+    '<span data-v="$&">ok</span>',
+  ];
+  for (const input of inputs) {
+    const protectedText = protectPlaceholders(input);
+    assert.ok(protectedText.placeholders.length > 0, input);
+    assert.equal(restorePlaceholders(protectedText.text, protectedText.placeholders), input);
+  }
+  assert.throws(
+    () => restorePlaceholders('bad __CXPH_0123456789X_0__', []),
+    /unknown protected placeholder/i,
+  );
+
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'codex-bridge-dollar-token-test-'));
+  const config = testConfig(directory);
+  const cache = new TranslationCache(config.cacheFile, 100);
+  await cache.initialize();
+  const service = new TranslationService(config, new FakeRunner(), cache);
+  const result = await service.translate({ text: inputs, source: 'en', target: 'ko' });
+  assert.deepEqual(
+    result.translations,
+    inputs.map((input) => '번역:' + input),
+  );
+});
+
 test('rejects oversized and malformed translation inputs', async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'codex-bridge-limit-test-'));
   const config = { ...testConfig(directory), maxTextChars: 3 };
@@ -287,6 +316,27 @@ test('rejects oversized translation metadata and oversized structured model outp
     service.translate({ text: 'ok' }),
     /exceeded the configured safety limit/i,
   );
+});
+
+test('preserves new cache writes after recovering from a truncated final line', async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'codex-bridge-cache-trunc-test-'));
+  const cacheFile = path.join(directory, 'translations.jsonl');
+  await writeFile(
+    cacheFile,
+    JSON.stringify({ key: 'first', value: 'one', createdAt: '2026-01-01T00:00:00Z' }) +
+      '\n{"key":"truncated","val',
+    'utf8',
+  );
+
+  const cache = new TranslationCache(cacheFile, 100, true);
+  await cache.initialize();
+  assert.equal(cache.get('first'), 'one');
+  await cache.set('second', 'two');
+
+  const reloaded = new TranslationCache(cacheFile, 100, true);
+  await reloaded.initialize();
+  assert.equal(reloaded.get('first'), 'one');
+  assert.equal(reloaded.get('second'), 'two');
 });
 
 function testConfig(directory: string): AppConfig {

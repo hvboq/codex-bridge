@@ -80,3 +80,40 @@ test('loadLocalAuth manages token creation, validation, concurrency, and env con
   assert.equal(fromEnv.token, 'custom-env-token-value-with-enough-length');
   assert.equal(fromEnv.created, false);
 });
+
+test('creates token.txt atomically under concurrent startup without exposing empty tokens', async () => {
+  const savedBridge = process.env.CODEX_BRIDGE_TOKEN;
+  const savedLegacy = process.env.CODEX_TRANSLATOR_TOKEN;
+  delete process.env.CODEX_BRIDGE_TOKEN;
+  delete process.env.CODEX_TRANSLATOR_TOKEN;
+  try {
+    for (let iteration = 0; iteration < 25; iteration += 1) {
+      const directory = await mkdtemp(path.join(os.tmpdir(), 'codex-bridge-auth-test-'));
+      const tokenFile = path.join(directory, 'token.txt');
+      try {
+        const results = await Promise.all(
+          Array.from({ length: 8 }, () => loadLocalAuth(tokenFile, false)),
+        );
+        const firstToken = results[0]?.token;
+        assert.ok(typeof firstToken === 'string' && firstToken.length === 64);
+        assert.equal(results.filter((entry) => entry.created).length, 1);
+        assert.ok(results.every((entry) => entry.token === firstToken));
+        assert.equal(tokenMatches(firstToken, 'Bearer ' + firstToken), true);
+        assert.equal(tokenMatches(firstToken, 'Bearer '), false);
+      } finally {
+        await rm(directory, { recursive: true, force: true });
+      }
+    }
+  } finally {
+    if (savedBridge === undefined) {
+      delete process.env.CODEX_BRIDGE_TOKEN;
+    } else {
+      process.env.CODEX_BRIDGE_TOKEN = savedBridge;
+    }
+    if (savedLegacy === undefined) {
+      delete process.env.CODEX_TRANSLATOR_TOKEN;
+    } else {
+      process.env.CODEX_TRANSLATOR_TOKEN = savedLegacy;
+    }
+  }
+});

@@ -55,18 +55,19 @@ function booleanEnv(name: string, legacyName: string, fallback = false): boolean
 function effortEnv(): AppConfig['reasoningEffort'] {
   const value = (
     envValue('CODEX_BRIDGE_REASONING_EFFORT', 'CODEX_TRANSLATOR_REASONING_EFFORT') ?? 'low'
-  ).toLowerCase();
+  ).trim().toLowerCase();
   if (!['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'].includes(value)) {
     throw new Error('CODEX_BRIDGE_REASONING_EFFORT is invalid');
   }
   return value as AppConfig['reasoningEffort'];
 }
 
-function assertLoopback(host: string): void {
+function assertLoopback(host: string): string {
   const normalized = host.trim().toLowerCase();
   if (!['127.0.0.1', '::1', 'localhost'].includes(normalized)) {
     throw new Error('For safety, CODEX_BRIDGE_HOST must be a loopback address');
   }
+  return normalized;
 }
 
 export function loadConfig(): AppConfig {
@@ -76,10 +77,9 @@ export function loadConfig(): AppConfig {
   const dataDirectory = path.resolve(
     envValue('CODEX_BRIDGE_DATA_DIR', 'CODEX_TRANSLATOR_DATA_DIR') ?? path.join(root, 'data'),
   );
-  const host = (envValue('CODEX_BRIDGE_HOST', 'CODEX_TRANSLATOR_HOST') ?? '127.0.0.1')
-    .trim()
-    .toLowerCase();
-  assertLoopback(host);
+  const host = assertLoopback(
+    envValue('CODEX_BRIDGE_HOST', 'CODEX_TRANSLATOR_HOST') ?? '127.0.0.1',
+  );
 
   return {
     host,

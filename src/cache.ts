@@ -10,6 +10,7 @@ interface CacheRecord {
 export class TranslationCache {
   private readonly values = new Map<string, string>();
   private diskEntries = 0;
+  private needsLeadingNewline = false;
   private writeChain: Promise<void> = Promise.resolve();
 
   constructor(
@@ -33,6 +34,7 @@ export class TranslationCache {
       return;
     }
 
+    this.needsLeadingNewline = contents.length > 0 && !contents.endsWith('\n');
     for (const line of contents.split(/\r?\n/)) {
       if (!line.trim()) {
         continue;
@@ -71,10 +73,12 @@ export class TranslationCache {
 
     const record: CacheRecord = { key, value, createdAt: new Date().toISOString() };
     const operation = this.writeChain.catch(() => undefined).then(async () => {
-      await appendFile(this.filePath, JSON.stringify(record) + '\n', {
+      const prefix = this.needsLeadingNewline ? '\n' : '';
+      await appendFile(this.filePath, prefix + JSON.stringify(record) + '\n', {
         encoding: 'utf8',
         mode: 0o600,
       });
+      this.needsLeadingNewline = false;
       this.diskEntries += 1;
       if (this.diskEntries >= this.maxEntries * 2) {
         await this.compact();
@@ -107,6 +111,7 @@ export class TranslationCache {
     await writeFile(tempPath, contents, { encoding: 'utf8', mode: 0o600 });
     await rm(this.filePath, { force: true });
     await rename(tempPath, this.filePath);
+    this.needsLeadingNewline = false;
     this.diskEntries = this.values.size;
   }
 }
