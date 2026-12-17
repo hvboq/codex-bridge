@@ -14,7 +14,7 @@ Security reports should follow [SECURITY.md](SECURITY.md). Do not place secrets 
 
 ## Development
 
-Use Node.js 18 or newer on Windows PowerShell:
+Use Node.js 24 or newer on Windows PowerShell:
 
 ```powershell
 npm.cmd ci

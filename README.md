@@ -208,7 +208,7 @@ Codex 로그인과 로컬 HTTP API Key는 서로 다른 자격 증명입니다.
 요구 사항:
 
 - Windows 10/11
-- Node.js 18 이상
+- Node.js 24 이상
 - Codex를 사용할 수 있는 ChatGPT 계정
 
 ```powershell

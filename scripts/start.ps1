@@ -9,11 +9,11 @@ if (Test-Path -LiteralPath $configFile) {
 }
 
 if (-not (Get-Command node.exe -ErrorAction SilentlyContinue)) {
-    throw "Node.js 18 or newer is required."
+    throw "Node.js 24 or newer is required."
 }
 $nodeMajor = [int](node.exe -p "Number(process.versions.node.split('.')[0])")
-if ($nodeMajor -lt 18) {
-    throw "Node.js 18 or newer is required. Found Node.js $nodeMajor."
+if ($nodeMajor -lt 24) {
+    throw "Node.js 24 or newer is required. Found Node.js $nodeMajor."
 }
 if (-not (Get-Command npm.cmd -ErrorAction SilentlyContinue)) {
     throw "npm.cmd was not found on PATH."
