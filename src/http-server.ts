@@ -1092,6 +1092,14 @@ function requestAbortController(
   response: ServerResponse,
 ): AbortController {
   const controller = new AbortController();
+  if (
+    request.aborted ||
+    (!response.writableEnded &&
+      (response.closed || response.destroyed || request.socket?.destroyed === true))
+  ) {
+    controller.abort();
+    return controller;
+  }
   request.once('aborted', () => controller.abort());
   response.once('close', () => {
     if (!response.writableEnded) {

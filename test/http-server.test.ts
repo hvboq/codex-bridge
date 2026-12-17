@@ -922,6 +922,67 @@ test('shuts down cleanly while a streaming generation is in flight', async (cont
   assert.doesNotMatch(body, /data: \[DONE\]/);
 });
 
+test('skips starting generation when the client disconnects during model preparation', async (context) => {
+  const { base, runner, server } = await startFixture(context);
+  const originalResolveModel = runner.resolveModel.bind(runner);
+
+  const runDisconnectedRequest = async (
+    pathName: string,
+    payload: Record<string, unknown>,
+  ): Promise<void> => {
+    let resolveStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      resolveStarted = resolve;
+    });
+    let releaseResolve!: () => void;
+    const release = new Promise<void>((resolve) => {
+      releaseResolve = resolve;
+    });
+    let resolveResponseClosed!: () => void;
+    const responseClosed = new Promise<void>((resolve) => {
+      resolveResponseClosed = resolve;
+    });
+
+    runner.resolveModel = async (requested?: string) => {
+      resolveStarted();
+      await release;
+      return originalResolveModel(requested);
+    };
+    server.once('request', (_req, res) => {
+      res.once('close', () => resolveResponseClosed());
+    });
+
+    const controller = new AbortController();
+    const pending = authorizedFetch(base + pathName, {
+      method: 'POST',
+      signal: controller.signal,
+      body: JSON.stringify(payload),
+    });
+
+    await started;
+    controller.abort();
+    await assert.rejects(pending, /abort/i);
+    await responseClosed;
+    releaseResolve();
+    await new Promise<void>((resolve) => setTimeout(resolve, 25));
+  };
+
+  try {
+    await runDisconnectedRequest('/v1/chat/completions', {
+      messages: [{ role: 'user', content: 'DISCONNECTED_CHAT' }],
+    });
+    assert.equal(runner.textCalls.length, 0);
+
+    await runDisconnectedRequest('/v1/responses', {
+      stream: true,
+      input: 'DISCONNECTED_STREAM',
+    });
+    assert.equal(runner.textCalls.length, 0);
+  } finally {
+    runner.resolveModel = originalResolveModel;
+  }
+});
+
 async function startFixture(
   context: TestContext,
   options: {

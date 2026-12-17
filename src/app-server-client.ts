@@ -574,13 +574,18 @@ export class CodexAppServerClient implements StructuredRunner {
   }
 
   private handleLine(line: string): void {
-    let message: JsonRpcMessage;
+    let parsed: unknown;
     try {
-      message = JSON.parse(line) as JsonRpcMessage;
+      parsed = JSON.parse(line);
     } catch {
       this.log('[codex] Ignored malformed JSON-RPC line');
       return;
     }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      this.log('[codex] Ignored malformed JSON-RPC line');
+      return;
+    }
+    const message = parsed as JsonRpcMessage;
 
     if (
       typeof message.id === 'number' &&
@@ -600,12 +605,16 @@ export class CodexAppServerClient implements StructuredRunner {
       return;
     }
 
-    if (message.id !== undefined && message.method) {
+    if (message.id !== undefined && typeof message.method === 'string' && message.method) {
       this.handleServerRequest(message);
       return;
     }
-    if (message.method) {
-      this.handleNotification(message.method, message.params ?? {});
+    if (typeof message.method === 'string' && message.method) {
+      const params =
+        message.params && typeof message.params === 'object' && !Array.isArray(message.params)
+          ? message.params
+          : {};
+      this.handleNotification(message.method, params);
     }
   }
 

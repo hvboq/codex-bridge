@@ -778,6 +778,30 @@ test('does not let a failed startup clobber a subsequent startup retry', async (
   assert.equal(secondChild.killed, false);
 });
 
+test('ignores non-object JSON-RPC lines and normalizes invalid notification params', () => {
+  const logs: string[] = [];
+  const client = new CodexAppServerClient(clientConfig(), (message) => logs.push(message));
+  const harness = client as unknown as {
+    handleLine(line: string): void;
+  };
+
+  assert.doesNotThrow(() => {
+    harness.handleLine('null');
+    harness.handleLine('123');
+    harness.handleLine('"hello"');
+    harness.handleLine('[]');
+  });
+  assert.equal(
+    logs.filter((entry) => /Ignored malformed JSON-RPC line/.test(entry)).length,
+    4,
+  );
+
+  assert.doesNotThrow(() => {
+    harness.handleLine(JSON.stringify({ method: 'turn/started', params: 'invalid' }));
+    harness.handleLine(JSON.stringify({ method: 'turn/started', params: [] }));
+  });
+});
+
 function clientConfig(overrides: Partial<AppConfig> = {}): AppConfig {
   return {
     host: '127.0.0.1',
