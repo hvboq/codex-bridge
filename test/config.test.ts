@@ -50,6 +50,15 @@ test('prefers CODEX_BRIDGE settings and falls back to v0.1 names', () => {
     assert.equal(canonical.maxConcurrentGenerations, 5);
     assert.equal(canonical.reasoningEffort, 'none');
     assert.equal(canonical.dataDirectory, path.join(canonicalHome, 'data'));
+
+    process.env.CODEX_BRIDGE_HOST = ' 127.0.0.1 ';
+    process.env.CODEX_BRIDGE_REASONING_EFFORT = ' HIGH ';
+    const trimmed = loadConfig();
+    assert.equal(trimmed.host, '127.0.0.1');
+    assert.equal(trimmed.reasoningEffort, 'high');
+
+    process.env.CODEX_BRIDGE_HOST = ' LOCALHOST ';
+    assert.equal(loadConfig().host, 'localhost');
   } finally {
     for (const [name, value] of saved) {
       if (value === undefined) {

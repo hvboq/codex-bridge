@@ -181,6 +181,7 @@ export function createHttpServer(
         await streamChatCompletion(
           request,
           response,
+          config,
           generations,
           prepared,
           body,
@@ -207,7 +208,7 @@ export function createHttpServer(
       setAdvisoryParametersHeader(response, advisoryParameters);
       setReasoningHeaders(response, prepared);
       if (body.stream === true) {
-        await streamResponse(request, response, generations, prepared, body, extraSecrets);
+        await streamResponse(request, response, config, generations, prepared, body, extraSecrets);
       } else {
         const abortController = requestAbortController(request, response);
         const result = await generations.generate(prepared, { signal: abortController.signal });
@@ -233,6 +234,41 @@ export function createHttpServer(
       error: { message: 'Route not found', type: 'not_found_error' },
     });
   }
+}
+
+export async function shutdownServer(
+  server: http.Server,
+  stopBackend: () => Promise<void>,
+  forceCloseTimeoutMs = 2_000,
+): Promise<void> {
+  const closed = new Promise<void>((resolve) => {
+    server.close(() => resolve());
+  });
+  await stopBackend();
+  const closeIdle = () => server.closeIdleConnections?.();
+  closeIdle();
+  setImmediate(closeIdle);
+  const idleInterval = setInterval(closeIdle, 25);
+  idleInterval.unref();
+  let forceTimer: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([
+      closed,
+      new Promise<void>((resolve) => {
+        forceTimer = setTimeout(() => {
+          server.closeAllConnections?.();
+          resolve();
+        }, forceCloseTimeoutMs);
+        forceTimer.unref();
+      }),
+    ]);
+  } finally {
+    clearInterval(idleInterval);
+    if (forceTimer) {
+      clearTimeout(forceTimer);
+    }
+  }
+  await closed;
 }
 
 async function readObject(
@@ -600,9 +636,16 @@ function sendChatCompletion(
   });
 }
 
+const MIN_SSE_BUFFER_BYTES = 1_048_576;
+
+function sseMaxBufferedBytes(config: AppConfig): number {
+  return Math.max(MIN_SSE_BUFFER_BYTES, config.maxTextChars * 24);
+}
+
 async function streamChatCompletion(
   request: IncomingMessage,
   response: ServerResponse,
+  config: AppConfig,
   generations: GenerationService,
   prepared: PreparedGeneration,
   requestBody: JsonObject,
@@ -613,52 +656,91 @@ async function streamChatCompletion(
   const abortController = requestAbortController(request, response);
   const includeUsage =
     (requestBody.stream_options as JsonObject | undefined)?.include_usage === true;
+  const maxBufferedBytes = sseMaxBufferedBytes(config);
   let streamed = '';
   try {
     const result = await generations.generate(prepared, {
       signal: abortController.signal,
-      onReady: () => {
+      onReady: async () => {
         startSse(response);
-        writeChatChunk(
+        await writeChatChunkAsync(
           response,
           id,
           created,
           prepared.model.id,
           { role: 'assistant', content: '' },
           null,
+          abortController.signal,
+          config.requestTimeoutMs,
         );
       },
       onDelta: (delta) => {
         streamed += delta;
-        writeChatChunk(response, id, created, prepared.model.id, { content: delta }, null);
+        writeChatChunk(
+          response,
+          id,
+          created,
+          prepared.model.id,
+          { content: delta },
+          null,
+          maxBufferedBytes,
+        );
       },
     });
     if (!streamed && result.content) {
       streamed = result.content;
-      writeChatChunk(response, id, created, result.model, { content: result.content }, null);
+      await writeChatChunkAsync(
+        response,
+        id,
+        created,
+        result.model,
+        { content: result.content },
+        null,
+        abortController.signal,
+        config.requestTimeoutMs,
+      );
     }
     if (streamed !== result.content) {
       throw new Error('Codex streamed output did not match the final response');
     }
-    writeChatChunk(response, id, created, result.model, {}, 'stop');
+    await writeChatChunkAsync(
+      response,
+      id,
+      created,
+      result.model,
+      {},
+      'stop',
+      abortController.signal,
+      config.requestTimeoutMs,
+    );
     if (includeUsage) {
-      writeSseData(response, {
-        id,
-        object: 'chat.completion.chunk',
-        created,
-        model: result.model,
-        choices: [],
-        usage: toChatUsage(result.usage),
-      });
+      await writeSseDataAsync(
+        response,
+        {
+          id,
+          object: 'chat.completion.chunk',
+          created,
+          model: result.model,
+          choices: [],
+          usage: toChatUsage(result.usage),
+        },
+        abortController.signal,
+        config.requestTimeoutMs,
+      );
     }
-    response.end('data: [DONE]\n\n');
+    if (!response.destroyed && !response.writableEnded) {
+      response.end('data: [DONE]\n\n');
+    }
   } catch (error) {
     if (!response.headersSent) {
       throw error;
     }
     if (!response.destroyed && !response.writableEnded && !abortController.signal.aborted) {
       try {
-        writeSseData(response, { error: streamErrorBody(error, extraSecrets) });
+        writeSseFrameBestEffort(
+          response,
+          formatSseData({ error: streamErrorBody(error, extraSecrets) }),
+        );
         response.end();
       } catch {
         response.destroy();
@@ -669,6 +751,22 @@ async function streamChatCompletion(
   }
 }
 
+function chatChunkPayload(
+  id: string,
+  created: number,
+  model: string,
+  delta: JsonObject,
+  finishReason: string | null,
+): JsonObject {
+  return {
+    id,
+    object: 'chat.completion.chunk',
+    created,
+    model,
+    choices: [{ index: 0, delta, logprobs: null, finish_reason: finishReason }],
+  };
+}
+
 function writeChatChunk(
   response: ServerResponse,
   id: string,
@@ -676,19 +774,37 @@ function writeChatChunk(
   model: string,
   delta: JsonObject,
   finishReason: string | null,
+  maxBufferedBytes: number,
 ): void {
-  writeSseData(response, {
-    id,
-    object: 'chat.completion.chunk',
-    created,
-    model,
-    choices: [{ index: 0, delta, logprobs: null, finish_reason: finishReason }],
-  });
+  writeSseData(
+    response,
+    chatChunkPayload(id, created, model, delta, finishReason),
+    maxBufferedBytes,
+  );
+}
+
+async function writeChatChunkAsync(
+  response: ServerResponse,
+  id: string,
+  created: number,
+  model: string,
+  delta: JsonObject,
+  finishReason: string | null,
+  signal: AbortSignal,
+  timeoutMs: number,
+): Promise<void> {
+  await writeSseDataAsync(
+    response,
+    chatChunkPayload(id, created, model, delta, finishReason),
+    signal,
+    timeoutMs,
+  );
 }
 
 async function streamResponse(
   request: IncomingMessage,
   response: ServerResponse,
+  config: AppConfig,
   generations: GenerationService,
   prepared: PreparedGeneration,
   requestBody: JsonObject,
@@ -696,21 +812,33 @@ async function streamResponse(
 ): Promise<void> {
   const ids = responseIds();
   const abortController = requestAbortController(request, response);
+  const maxBufferedBytes = sseMaxBufferedBytes(config);
   let sequence = 0;
   let streamed = '';
+  const buildEvent = (type: string, body: JsonObject): JsonObject => ({
+    type,
+    sequence_number: sequence++,
+    ...body,
+  });
   const event = (type: string, body: JsonObject) => {
-    writeResponseEvent(response, {
-      type,
-      sequence_number: sequence++,
-      ...body,
-    });
+    writeResponseEvent(response, buildEvent(type, body), maxBufferedBytes);
+  };
+  const eventAsync = (type: string, body: JsonObject) =>
+    writeResponseEventAsync(
+      response,
+      buildEvent(type, body),
+      abortController.signal,
+      config.requestTimeoutMs,
+    );
+  const eventBestEffort = (type: string, body: JsonObject) => {
+    writeSseFrameBestEffort(response, formatResponseEvent(buildEvent(type, body)));
   };
   try {
     const result = await generations.generate(prepared, {
       signal: abortController.signal,
-      onReady: () => {
+      onReady: async () => {
         startSse(response);
-        event('response.created', {
+        await eventAsync('response.created', {
           response: createResponseObject(
             ids,
             prepared.model.id,
@@ -721,7 +849,7 @@ async function streamResponse(
             null,
           ),
         });
-        event('response.in_progress', {
+        await eventAsync('response.in_progress', {
           response: createResponseObject(
             ids,
             prepared.model.id,
@@ -732,11 +860,11 @@ async function streamResponse(
             null,
           ),
         });
-        event('response.output_item.added', {
+        await eventAsync('response.output_item.added', {
           output_index: 0,
           item: responseMessage(ids.messageId, '', 'in_progress'),
         });
-        event('response.content_part.added', {
+        await eventAsync('response.content_part.added', {
           item_id: ids.messageId,
           output_index: 0,
           content_index: 0,
@@ -756,7 +884,7 @@ async function streamResponse(
     });
     if (!streamed && result.content) {
       streamed = result.content;
-      event('response.output_text.delta', {
+      await eventAsync('response.output_text.delta', {
         item_id: ids.messageId,
         output_index: 0,
         content_index: 0,
@@ -767,24 +895,24 @@ async function streamResponse(
     if (streamed !== result.content) {
       throw new Error('Codex streamed output did not match the final response');
     }
-    event('response.output_text.done', {
+    await eventAsync('response.output_text.done', {
       item_id: ids.messageId,
       output_index: 0,
       content_index: 0,
       text: result.content,
       logprobs: [],
     });
-    event('response.content_part.done', {
+    await eventAsync('response.content_part.done', {
       item_id: ids.messageId,
       output_index: 0,
       content_index: 0,
       part: outputTextPart(result.content),
     });
-    event('response.output_item.done', {
+    await eventAsync('response.output_item.done', {
       output_index: 0,
       item: responseMessage(ids.messageId, result.content, 'completed'),
     });
-    event('response.completed', {
+    await eventAsync('response.completed', {
       response: createResponseObject(
         ids,
         result.model,
@@ -795,19 +923,21 @@ async function streamResponse(
         result.usage,
       ),
     });
-    response.end();
+    if (!response.destroyed && !response.writableEnded) {
+      response.end();
+    }
   } catch (error) {
     if (!response.headersSent) {
       throw error;
     }
     if (!response.destroyed && !response.writableEnded && !abortController.signal.aborted) {
       try {
-        event('error', {
+        eventBestEffort('error', {
           code: 'codex_bridge_error',
           message: sanitizePublicErrorMessage(error, extraSecrets),
           param: null,
         });
-        event('response.failed', {
+        eventBestEffort('response.failed', {
           response: createFailedResponse(
             ids,
             prepared.model.id,
@@ -962,6 +1092,14 @@ function requestAbortController(
   response: ServerResponse,
 ): AbortController {
   const controller = new AbortController();
+  if (
+    request.aborted ||
+    (!response.writableEnded &&
+      (response.closed || response.destroyed || request.socket?.destroyed === true))
+  ) {
+    controller.abort();
+    return controller;
+  }
   request.once('aborted', () => controller.abort());
   response.once('close', () => {
     if (!response.writableEnded) {
@@ -982,22 +1120,130 @@ function startSse(response: ServerResponse): void {
   response.flushHeaders();
 }
 
-function writeSseData(response: ServerResponse, value: unknown): void {
+function formatSseData(value: unknown): string {
+  return 'data: ' + JSON.stringify(value) + '\n\n';
+}
+
+function formatResponseEvent(value: JsonObject): string {
+  return 'event: ' + value.type + '\n' + 'data: ' + JSON.stringify(value) + '\n\n';
+}
+
+function writeSseFrameBestEffort(response: ServerResponse, frame: string): void {
   if (!response.destroyed && !response.writableEnded) {
-    if (!response.write('data: ' + JSON.stringify(value) + '\n\n')) {
+    response.write(frame);
+  }
+}
+
+function writeSseFrame(
+  response: ServerResponse,
+  frame: string,
+  maxBufferedBytes: number,
+): void {
+  if (!response.destroyed && !response.writableEnded) {
+    const drained = response.write(frame);
+    if (!drained && response.writableLength > maxBufferedBytes) {
       throw new Error('SSE client is too slow');
     }
   }
 }
 
-function writeResponseEvent(response: ServerResponse, value: JsonObject): void {
-  if (!response.destroyed && !response.writableEnded) {
-    const frame =
-      'event: ' + value.type + '\n' + 'data: ' + JSON.stringify(value) + '\n\n';
-    if (!response.write(frame)) {
-      throw new Error('SSE client is too slow');
-    }
+async function writeSseFrameAsync(
+  response: ServerResponse,
+  frame: string,
+  signal: AbortSignal,
+  timeoutMs: number,
+): Promise<void> {
+  if (response.destroyed || response.writableEnded) {
+    return;
   }
+  if (response.write(frame)) {
+    return;
+  }
+  await waitForDrain(response, signal, timeoutMs);
+}
+
+function waitForDrain(
+  response: ServerResponse,
+  signal: AbortSignal,
+  timeoutMs: number,
+): Promise<void> {
+  if (response.destroyed || response.writableEnded) {
+    return Promise.resolve();
+  }
+  if (signal.aborted) {
+    return Promise.reject(new Error('Codex generation was cancelled'));
+  }
+  return new Promise<void>((resolve, reject) => {
+    const cleanup = () => {
+      clearTimeout(timer);
+      response.off('drain', onDrain);
+      response.off('close', onClose);
+      response.off('error', onError);
+      signal.removeEventListener('abort', onAbort);
+    };
+    const onDrain = () => {
+      cleanup();
+      resolve();
+    };
+    const onClose = () => {
+      cleanup();
+      if (response.writableEnded) {
+        resolve();
+      } else {
+        reject(new Error('Codex generation was cancelled'));
+      }
+    };
+    const onError = (error: Error) => {
+      cleanup();
+      reject(error);
+    };
+    const onAbort = () => {
+      cleanup();
+      reject(new Error('Codex generation was cancelled'));
+    };
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new Error('SSE client is too slow'));
+    }, timeoutMs);
+    response.once('drain', onDrain);
+    response.once('close', onClose);
+    response.once('error', onError);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function writeSseData(
+  response: ServerResponse,
+  value: unknown,
+  maxBufferedBytes: number,
+): void {
+  writeSseFrame(response, formatSseData(value), maxBufferedBytes);
+}
+
+function writeSseDataAsync(
+  response: ServerResponse,
+  value: unknown,
+  signal: AbortSignal,
+  timeoutMs: number,
+): Promise<void> {
+  return writeSseFrameAsync(response, formatSseData(value), signal, timeoutMs);
+}
+
+function writeResponseEvent(
+  response: ServerResponse,
+  value: JsonObject,
+  maxBufferedBytes: number,
+): void {
+  writeSseFrame(response, formatResponseEvent(value), maxBufferedBytes);
+}
+
+function writeResponseEventAsync(
+  response: ServerResponse,
+  value: JsonObject,
+  signal: AbortSignal,
+  timeoutMs: number,
+): Promise<void> {
+  return writeSseFrameAsync(response, formatResponseEvent(value), signal, timeoutMs);
 }
 
 function sendJson(

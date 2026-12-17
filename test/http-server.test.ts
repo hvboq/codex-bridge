@@ -13,7 +13,7 @@ import {
 import { TranslationCache } from '../src/cache.js';
 import type { AppConfig } from '../src/config.js';
 import { GenerationService } from '../src/generation-service.js';
-import { createHttpServer } from '../src/http-server.js';
+import { createHttpServer, shutdownServer } from '../src/http-server.js';
 import { TranslationService } from '../src/translation-service.js';
 import type { CodexModel, CodexModelSelection } from '../src/types.js';
 
@@ -33,6 +33,7 @@ const HTTP_MODELS: CodexModel[] = [
 class HttpFakeRunner implements StructuredRunner {
   readonly abortedPrompts: string[] = [];
   readonly structuredCalls: Array<{ model: string; prompt: string }> = [];
+  rejectWaitStop: ((error: Error) => void) | null = null;
   readonly textCalls: Array<{
     developerInstructions?: string;
     historyItems: Array<Record<string, unknown>>;
@@ -121,6 +122,43 @@ class HttpFakeRunner implements StructuredRunner {
         } else {
           options.signal?.addEventListener('abort', abort, { once: true });
         }
+      });
+    }
+    if (prompt === 'LARGE_RESPONSES') {
+      const content = '한글응답'.repeat(1_500);
+      for (let offset = 0; offset < content.length; offset += 600) {
+        options.onDelta?.(content.slice(offset, offset + 600));
+      }
+      return {
+        content,
+        usage: {
+          totalTokens: 15,
+          inputTokens: 10,
+          cachedInputTokens: 2,
+          outputTokens: 5,
+          reasoningOutputTokens: 1,
+        },
+      };
+    }
+    if (prompt === 'LARGE_CHAT') {
+      const content = '한'.repeat(8_000);
+      for (let offset = 0; offset < content.length; offset += 200) {
+        options.onDelta?.(content.slice(offset, offset + 200));
+      }
+      return {
+        content,
+        usage: {
+          totalTokens: 15,
+          inputTokens: 10,
+          cachedInputTokens: 2,
+          outputTokens: 5,
+          reasoningOutputTokens: 1,
+        },
+      };
+    }
+    if (prompt === 'WAIT_STOP') {
+      return new Promise<never>((_resolve, reject) => {
+        this.rejectWaitStop = reject;
       });
     }
     const parts = ['G:', prompt];
@@ -811,6 +849,140 @@ test('redacts secrets, filesystem paths, OS errors, and stack traces across HTTP
   assert.match(leakSseText, /\[path\]/);
 });
 
+test('streams large Responses and Chat payloads past the 16 KiB socket high-water mark', async (context) => {
+  const { base } = await startFixture(context);
+  const largeInstructions = 'Rule '.repeat(2_000);
+  const expectedResponsesContent = '한글응답'.repeat(1_500);
+
+  const responses = await authorizedFetch(base + '/v1/responses', {
+    method: 'POST',
+    body: JSON.stringify({
+      stream: true,
+      instructions: largeInstructions,
+      input: 'LARGE_RESPONSES',
+    }),
+  });
+  assert.equal(responses.status, 200);
+  const responseEvents = parseTypedEvents(await responses.text());
+  assert.equal(responseEvents[0]?.type, 'response.created');
+  assert.equal(responseEvents.at(-4)?.type, 'response.output_text.done');
+  assert.equal(responseEvents.at(-3)?.type, 'response.content_part.done');
+  assert.equal(responseEvents.at(-2)?.type, 'response.output_item.done');
+  assert.equal(responseEvents.at(-1)?.type, 'response.completed');
+  assert.equal(responseEvents.at(-1)?.data.response.output_text, expectedResponsesContent);
+  assert.equal(
+    responseEvents
+      .filter((entry) => entry.type === 'response.output_text.delta')
+      .map((entry) => entry.data.delta)
+      .join(''),
+    expectedResponsesContent,
+  );
+  assert.ok(!responseEvents.some((entry) => entry.type === 'error' || entry.type === 'response.failed'));
+
+  const expectedChatContent = '한'.repeat(8_000);
+  const chat = await authorizedFetch(base + '/v1/chat/completions', {
+    method: 'POST',
+    body: JSON.stringify({
+      stream: true,
+      messages: [{ role: 'user', content: 'LARGE_CHAT' }],
+    }),
+  });
+  assert.equal(chat.status, 200);
+  const chatFrames = parseDataFrames(await chat.text());
+  assert.equal(chatFrames.at(-1), '[DONE]');
+  const chatChunks = chatFrames.slice(0, -1).map((frame) => JSON.parse(frame));
+  assert.equal(chatChunks.at(-1).choices[0].finish_reason, 'stop');
+  assert.equal(
+    chatChunks.slice(1, -1).map((chunk) => chunk.choices[0].delta.content ?? '').join(''),
+    expectedChatContent,
+  );
+});
+
+test('shuts down cleanly while a streaming generation is in flight', async (context) => {
+  const { base, runner, server } = await startFixture(context);
+  const pendingResponse = authorizedFetch(base + '/v1/chat/completions', {
+    method: 'POST',
+    body: JSON.stringify({
+      stream: true,
+      messages: [{ role: 'user', content: 'WAIT_STOP' }],
+    }),
+  }).then((response) => response.text());
+
+  await eventually(() => runner.rejectWaitStop !== null);
+
+  let backendStopped = false;
+  await shutdownServer(server, async () => {
+    backendStopped = true;
+    runner.rejectWaitStop?.(new Error('Codex app-server stopped'));
+  });
+
+  const body = await pendingResponse;
+  assert.equal(backendStopped, true);
+  assert.match(body, /Codex app-server stopped/);
+  assert.doesNotMatch(body, /data: \[DONE\]/);
+});
+
+test('skips starting generation when the client disconnects during model preparation', async (context) => {
+  const { base, runner, server } = await startFixture(context);
+  const originalResolveModel = runner.resolveModel.bind(runner);
+
+  const runDisconnectedRequest = async (
+    pathName: string,
+    payload: Record<string, unknown>,
+  ): Promise<void> => {
+    let resolveStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      resolveStarted = resolve;
+    });
+    let releaseResolve!: () => void;
+    const release = new Promise<void>((resolve) => {
+      releaseResolve = resolve;
+    });
+    let resolveResponseClosed!: () => void;
+    const responseClosed = new Promise<void>((resolve) => {
+      resolveResponseClosed = resolve;
+    });
+
+    runner.resolveModel = async (requested?: string) => {
+      resolveStarted();
+      await release;
+      return originalResolveModel(requested);
+    };
+    server.once('request', (_req, res) => {
+      res.once('close', () => resolveResponseClosed());
+    });
+
+    const controller = new AbortController();
+    const pending = authorizedFetch(base + pathName, {
+      method: 'POST',
+      signal: controller.signal,
+      body: JSON.stringify(payload),
+    });
+
+    await started;
+    controller.abort();
+    await assert.rejects(pending, /abort/i);
+    await responseClosed;
+    releaseResolve();
+    await new Promise<void>((resolve) => setTimeout(resolve, 25));
+  };
+
+  try {
+    await runDisconnectedRequest('/v1/chat/completions', {
+      messages: [{ role: 'user', content: 'DISCONNECTED_CHAT' }],
+    });
+    assert.equal(runner.textCalls.length, 0);
+
+    await runDisconnectedRequest('/v1/responses', {
+      stream: true,
+      input: 'DISCONNECTED_STREAM',
+    });
+    assert.equal(runner.textCalls.length, 0);
+  } finally {
+    runner.resolveModel = originalResolveModel;
+  }
+});
+
 async function startFixture(
   context: TestContext,
   options: {
@@ -829,6 +1001,7 @@ async function startFixture(
   base: string;
   port: number;
   runner: HttpFakeRunner;
+  server: http.Server;
 }> {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'codex-bridge-http-test-'));
   const config = testConfig(directory);
@@ -855,10 +1028,12 @@ async function startFixture(
   );
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   context.after(async () => {
-    await new Promise<void>((resolve) => {
-      server.closeAllConnections?.();
-      server.close(() => resolve());
-    });
+    if (server.listening) {
+      await new Promise<void>((resolve) => {
+        server.closeAllConnections?.();
+        server.close(() => resolve());
+      });
+    }
     await rm(directory, { recursive: true, force: true });
   });
   const port = (server.address() as AddressInfo).port;
@@ -866,6 +1041,7 @@ async function startFixture(
     base: 'http://127.0.0.1:' + port,
     port,
     runner,
+    server,
   };
 }
 

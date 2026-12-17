@@ -19,7 +19,7 @@ import {
 } from './prompt.js';
 
 interface JsonRpcMessage {
-  id?: number;
+  id?: number | string;
   method?: string;
   params?: Record<string, unknown>;
   result?: unknown;
@@ -32,12 +32,19 @@ interface PendingRequest {
   timer: NodeJS.Timeout;
 }
 
+interface TurnInterruptState {
+  turnId?: string;
+  interruptRequested: boolean;
+  interruptSent: boolean;
+}
+
 interface TurnWaiter {
   messages: string[];
   streamingItemIds: Set<string>;
   onDelta?: (delta: string) => void;
   removeAbortListener?: () => void;
   usage: TokenUsage | null;
+  interrupt: TurnInterruptState;
   resolve: (value: TextRunResult) => void;
   reject: (error: Error) => void;
   timer: NodeJS.Timeout;
@@ -329,6 +336,10 @@ export class CodexAppServerClient implements StructuredRunner {
         void this.request('thread/unsubscribe', { threadId }, 5_000).catch(() => undefined);
         throw error;
       }
+      if (options.signal?.aborted) {
+        void this.request('thread/unsubscribe', { threadId }, 5_000).catch(() => undefined);
+        throw new Error('Codex generation was cancelled');
+      }
     }
     try {
       await options.onReady?.();
@@ -336,13 +347,18 @@ export class CodexAppServerClient implements StructuredRunner {
       void this.request('thread/unsubscribe', { threadId }, 5_000).catch(() => undefined);
       throw error;
     }
-    const result = this.waitForTurn(threadId, options);
+    if (options.signal?.aborted) {
+      void this.request('thread/unsubscribe', { threadId }, 5_000).catch(() => undefined);
+      throw new Error('Codex generation was cancelled');
+    }
+    const interruptState: TurnInterruptState = {
+      interruptRequested: false,
+      interruptSent: false,
+    };
+    const result = this.waitForTurn(threadId, options, interruptState);
     void result.catch(() => undefined);
 
     try {
-      if (options.signal?.aborted) {
-        throw new Error('Codex generation was cancelled');
-      }
       const turnParams: Record<string, unknown> = {
         threadId,
         input: [{ type: 'text', text: prompt }],
@@ -356,14 +372,21 @@ export class CodexAppServerClient implements StructuredRunner {
       if (outputSchema !== undefined) {
         turnParams.outputSchema = outputSchema;
       }
-      await this.request(
+      const turnStart = this.request<{ turn?: { id?: string } }>(
         'turn/start',
         turnParams,
         20_000,
-      );
-      return await result;
+      ).then((startedTurn) => {
+        const startedTurnId = startedTurn?.turn?.id;
+        if (typeof startedTurnId === 'string' && startedTurnId) {
+          this.recordTurnId(threadId, interruptState, startedTurnId);
+        }
+      });
+      void turnStart.catch(() => undefined);
+      const [, turnResult] = await Promise.all([turnStart, result]);
+      return turnResult;
     } catch (error) {
-      void this.request('turn/interrupt', { threadId }, 5_000).catch(() => undefined);
+      this.requestTurnInterrupt(threadId, interruptState);
       this.rejectTurn(threadId, error instanceof Error ? error : new Error(String(error)));
       await result.catch(() => undefined);
       throw error;
@@ -411,28 +434,33 @@ export class CodexAppServerClient implements StructuredRunner {
     if (this.startPromise) {
       return this.startPromise;
     }
-    this.startPromise = this.startInternal();
+    const starting = this.startInternal();
+    this.startPromise = starting;
     try {
-      await this.startPromise;
+      await starting;
     } catch (error) {
       const normalized = error instanceof Error ? error : new Error(String(error));
-      this.lineReader?.close();
-      this.lineReader = null;
-      const child = this.child;
-      this.child = null;
-      if (child && !child.killed) {
-        child.kill();
+      if (this.startPromise === starting) {
+        this.lineReader?.close();
+        this.lineReader = null;
+        const child = this.child;
+        this.child = null;
+        if (child && !child.killed) {
+          child.kill();
+        }
+        this.status = {
+          ready: false,
+          authMode: null,
+          planType: null,
+          error: sanitizePublicErrorMessage(normalized),
+        };
+        this.failAll(normalized);
       }
-      this.status = {
-        ready: false,
-        authMode: null,
-        planType: null,
-        error: sanitizePublicErrorMessage(normalized),
-      };
-      this.failAll(normalized);
       throw normalized;
     } finally {
-      this.startPromise = null;
+      if (this.startPromise === starting) {
+        this.startPromise = null;
+      }
     }
   }
 
@@ -451,6 +479,7 @@ export class CodexAppServerClient implements StructuredRunner {
 
     this.lineReader = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
     this.lineReader.on('line', (line) => this.handleLine(line));
+    child.stdin.on('error', (error) => this.handleExit(error, child));
     child.stderr.on('data', (chunk: Buffer) => {
       const message = redactSensitiveText(chunk.toString('utf8'));
       if (message) {
@@ -545,15 +574,23 @@ export class CodexAppServerClient implements StructuredRunner {
   }
 
   private handleLine(line: string): void {
-    let message: JsonRpcMessage;
+    let parsed: unknown;
     try {
-      message = JSON.parse(line) as JsonRpcMessage;
+      parsed = JSON.parse(line);
     } catch {
       this.log('[codex] Ignored malformed JSON-RPC line');
       return;
     }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      this.log('[codex] Ignored malformed JSON-RPC line');
+      return;
+    }
+    const message = parsed as JsonRpcMessage;
 
-    if (message.id !== undefined && (message.result !== undefined || message.error !== undefined)) {
+    if (
+      typeof message.id === 'number' &&
+      (message.result !== undefined || message.error !== undefined)
+    ) {
       const pending = this.pending.get(message.id);
       if (!pending) {
         return;
@@ -568,26 +605,45 @@ export class CodexAppServerClient implements StructuredRunner {
       return;
     }
 
-    if (message.id !== undefined && message.method) {
+    if (message.id !== undefined && typeof message.method === 'string' && message.method) {
       this.handleServerRequest(message);
       return;
     }
-    if (message.method) {
-      this.handleNotification(message.method, message.params ?? {});
+    if (typeof message.method === 'string' && message.method) {
+      const params =
+        message.params && typeof message.params === 'object' && !Array.isArray(message.params)
+          ? message.params
+          : {};
+      this.handleNotification(message.method, params);
     }
   }
 
   private handleNotification(method: string, params: Record<string, unknown>): void {
     const threadId = typeof params.threadId === 'string' ? params.threadId : undefined;
+    const activeWaiter = threadId ? this.turns.get(threadId) : undefined;
+    if (threadId && activeWaiter && !activeWaiter.settled) {
+      const turnObject = params.turn as { id?: unknown } | undefined;
+      const notificationTurnId =
+        typeof params.turnId === 'string' && params.turnId
+          ? params.turnId
+          : method === 'turn/started' && typeof turnObject?.id === 'string' && turnObject.id
+            ? turnObject.id
+            : undefined;
+      if (notificationTurnId) {
+        this.recordTurnId(threadId, activeWaiter.interrupt, notificationTurnId);
+      }
+    }
+    if (method === 'turn/started') {
+      return;
+    }
     if (method === 'thread/tokenUsage/updated' && threadId) {
       const tokenUsage = params.tokenUsage as {
         last?: Partial<TokenUsage>;
       } | undefined;
       const last = tokenUsage?.last;
       if (last && isTokenUsage(last)) {
-        const waiter = this.turns.get(threadId);
-        if (waiter && !waiter.settled) {
-          waiter.usage = { ...last };
+        if (activeWaiter && !activeWaiter.settled) {
+          activeWaiter.usage = { ...last };
         }
       }
       return;
@@ -599,25 +655,24 @@ export class CodexAppServerClient implements StructuredRunner {
         phase?: string | null;
       } | undefined;
       if (item?.type === 'agentMessage' && item.phase === 'final_answer' && item.id) {
-        this.turns.get(threadId)?.streamingItemIds.add(item.id);
+        activeWaiter?.streamingItemIds.add(item.id);
       }
       return;
     }
     if (method === 'item/agentMessage/delta' && threadId) {
       const delta = typeof params.delta === 'string' ? params.delta : undefined;
       const itemId = typeof params.itemId === 'string' ? params.itemId : undefined;
-      const waiter = this.turns.get(threadId);
       if (
         delta &&
         itemId &&
-        waiter &&
-        waiter.streamingItemIds.has(itemId) &&
-        !waiter.settled
+        activeWaiter &&
+        activeWaiter.streamingItemIds.has(itemId) &&
+        !activeWaiter.settled
       ) {
         try {
-          waiter.onDelta?.(delta);
+          activeWaiter.onDelta?.(delta);
         } catch (error) {
-          void this.request('turn/interrupt', { threadId }, 5_000).catch(() => undefined);
+          this.requestTurnInterrupt(threadId, activeWaiter.interrupt);
           this.rejectTurn(
             threadId,
             error instanceof Error ? error : new Error(String(error)),
@@ -638,7 +693,7 @@ export class CodexAppServerClient implements StructuredRunner {
         item.phase === 'final_answer' &&
         typeof item.text === 'string'
       ) {
-        this.turns.get(threadId)?.messages.push(item.text);
+        activeWaiter?.messages.push(item.text);
       }
       return;
     }
@@ -653,7 +708,7 @@ export class CodexAppServerClient implements StructuredRunner {
     }
 
     if (method === 'turn/completed' && threadId) {
-      const waiter = this.turns.get(threadId);
+      const waiter = activeWaiter;
       if (!waiter || waiter.settled) {
         return;
       }
@@ -663,6 +718,7 @@ export class CodexAppServerClient implements StructuredRunner {
         items?: Array<{ type?: string; text?: string; phase?: string | null }>;
       } | undefined;
       if (turn?.status && turn.status !== 'completed') {
+        waiter.interrupt.interruptSent = true;
         this.rejectTurn(threadId, new Error(turn.error?.message ?? 'Codex turn ' + turn.status));
         return;
       }
@@ -676,6 +732,7 @@ export class CodexAppServerClient implements StructuredRunner {
         .filter((text): text is string => typeof text === 'string');
       const finalMessage = itemMessages?.at(-1) ?? waiter.messages.at(-1);
       if (finalMessage === undefined) {
+        waiter.interrupt.interruptSent = true;
         this.rejectTurn(threadId, new Error('Codex returned no final translation'));
         return;
       }
@@ -689,33 +746,44 @@ export class CodexAppServerClient implements StructuredRunner {
 
   private handleServerRequest(message: JsonRpcMessage): void {
     const method = message.method ?? '';
-    let result: unknown;
+    let response: JsonRpcMessage;
     if (method.includes('requestApproval')) {
-      result = method === 'item/permissions/requestApproval'
-        ? { permissions: [], scope: 'turn' }
-        : { decision: 'decline' };
+      response = {
+        id: message.id,
+        result:
+          method === 'item/permissions/requestApproval'
+            ? { permissions: {}, scope: 'turn' }
+            : { decision: 'decline' },
+      };
     } else if (method === 'mcpServer/elicitation/request') {
-      result = { action: 'decline', content: null };
+      response = { id: message.id, result: { action: 'decline', content: null } };
     } else if (method === 'item/tool/requestUserInput') {
-      result = { answers: {} };
+      response = { id: message.id, result: { answers: {} } };
     } else {
-      this.send({
+      response = {
         id: message.id,
         error: { code: -32601, message: 'Client does not support ' + method },
-      });
-      return;
+      };
     }
-    this.send({ id: message.id, result });
+    try {
+      this.send(response);
+    } catch (error) {
+      this.log('[codex] Failed to reply to server request: ' + sanitizePublicErrorMessage(error));
+    }
   }
 
-  private waitForTurn(threadId: string, options: TextRunOptions): Promise<TextRunResult> {
+  private waitForTurn(
+    threadId: string,
+    options: TextRunOptions,
+    interrupt: TurnInterruptState = { interruptRequested: false, interruptSent: false },
+  ): Promise<TextRunResult> {
     return new Promise<TextRunResult>((resolve, reject) => {
       const timer = setTimeout(() => {
-        void this.request('turn/interrupt', { threadId }, 5_000).catch(() => undefined);
+        this.requestTurnInterrupt(threadId, interrupt);
         this.rejectTurn(threadId, new Error('Codex generation timed out'));
       }, this.config.requestTimeoutMs);
       const abort = () => {
-        void this.request('turn/interrupt', { threadId }, 5_000).catch(() => undefined);
+        this.requestTurnInterrupt(threadId, interrupt);
         this.rejectTurn(threadId, new Error('Codex generation was cancelled'));
       };
       const removeAbortListener = options.signal
@@ -727,6 +795,7 @@ export class CodexAppServerClient implements StructuredRunner {
         onDelta: options.onDelta,
         removeAbortListener,
         usage: null,
+        interrupt,
         resolve,
         reject,
         timer,
@@ -738,6 +807,27 @@ export class CodexAppServerClient implements StructuredRunner {
         options.signal?.addEventListener('abort', abort, { once: true });
       }
     });
+  }
+
+  private recordTurnId(threadId: string, state: TurnInterruptState, turnId: string): void {
+    if (!turnId || state.turnId === turnId) {
+      return;
+    }
+    state.turnId = turnId;
+    if (state.interruptRequested && !state.interruptSent) {
+      state.interruptSent = true;
+      void this.request('turn/interrupt', { threadId, turnId }, 5_000).catch(() => undefined);
+    }
+  }
+
+  private requestTurnInterrupt(threadId: string, state: TurnInterruptState): void {
+    state.interruptRequested = true;
+    if (state.turnId && !state.interruptSent) {
+      state.interruptSent = true;
+      void this.request('turn/interrupt', { threadId, turnId: state.turnId }, 5_000).catch(
+        () => undefined,
+      );
+    }
   }
 
   private rejectTurn(threadId: string, error: Error): void {
@@ -759,6 +849,9 @@ export class CodexAppServerClient implements StructuredRunner {
     this.child = null;
     this.lineReader?.close();
     this.lineReader = null;
+    if (!child.killed) {
+      child.kill();
+    }
     this.status = {
       ready: false,
       authMode: null,
@@ -766,7 +859,6 @@ export class CodexAppServerClient implements StructuredRunner {
       error: sanitizePublicErrorMessage(error),
     };
     this.failAll(error);
-    this.startPromise = null;
     this.clearModelCatalog();
   }
 

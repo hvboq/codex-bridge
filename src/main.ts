@@ -5,7 +5,7 @@ import { TranslationCache } from './cache.js';
 import { CodexAppServerClient } from './app-server-client.js';
 import { TranslationService } from './translation-service.js';
 import { GenerationService } from './generation-service.js';
-import { createHttpServer } from './http-server.js';
+import { createHttpServer, shutdownServer } from './http-server.js';
 import { redactSensitiveText } from './sanitize.js';
 
 async function main(): Promise<void> {
@@ -58,10 +58,14 @@ async function main(): Promise<void> {
     }
   });
 
-  const shutdown = async (signal: string) => {
+  let shuttingDown: Promise<void> | null = null;
+  const shutdown = (signal: string) => {
+    if (shuttingDown) {
+      return shuttingDown;
+    }
     console.log('Stopping after ' + signal);
-    await new Promise<void>((resolve) => server.close(() => resolve()));
-    await client.stop();
+    shuttingDown = shutdownServer(server, () => client.stop());
+    return shuttingDown;
   };
 
   process.once('SIGINT', () => {
