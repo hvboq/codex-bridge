@@ -3,7 +3,7 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location -LiteralPath $root
 $configFile = Join-Path $root "config.ps1"
-if (Test-Path -LiteralPath $configFile) {
+if (Test-Path -LiteralPath $configFile -PathType Leaf) {
     . $configFile
 }
 
@@ -15,15 +15,26 @@ function Get-EnvValue([string]$CurrentName, [string]$LegacyName, [string]$Fallba
     return $Fallback
 }
 
-$hostName = Get-EnvValue "CODEX_BRIDGE_HOST" "CODEX_TRANSLATOR_HOST" "127.0.0.1"
+$hostName = (Get-EnvValue "CODEX_BRIDGE_HOST" "CODEX_TRANSLATOR_HOST" "127.0.0.1").Trim().ToLowerInvariant()
+if ($hostName -notin @("127.0.0.1", "::1", "localhost")) {
+    throw "Refusing to send local bearer token to non-loopback host: $hostName"
+}
 $uriHost = if ($hostName -eq "::1") { "[::1]" } else { $hostName }
-$port = Get-EnvValue "CODEX_BRIDGE_PORT" "CODEX_TRANSLATOR_PORT" "8765"
+$rawPort = (Get-EnvValue "CODEX_BRIDGE_PORT" "CODEX_TRANSLATOR_PORT" "8765").Trim()
+$portNumber = 0
+if (-not [int]::TryParse($rawPort, [ref]$portNumber) -or $portNumber -lt 1 -or $portNumber -gt 65535) {
+    throw "Invalid port: $rawPort"
+}
+$port = [string]$portNumber
 $homeDirectory = Get-EnvValue "CODEX_BRIDGE_HOME" "CODEX_TRANSLATOR_HOME" $root
 $dataDirectory = Get-EnvValue "CODEX_BRIDGE_DATA_DIR" "CODEX_TRANSLATOR_DATA_DIR" (Join-Path $homeDirectory "data")
 $tokenPath = Join-Path $dataDirectory "token.txt"
-$token = Get-EnvValue "CODEX_BRIDGE_TOKEN" "CODEX_TRANSLATOR_TOKEN" ""
-if (-not $token -and (Test-Path -LiteralPath $tokenPath)) {
-    $token = (Get-Content -LiteralPath $tokenPath -Raw).Trim()
+$token = (Get-EnvValue "CODEX_BRIDGE_TOKEN" "CODEX_TRANSLATOR_TOKEN" "").Trim()
+if (-not $token -and (Test-Path -LiteralPath $tokenPath -PathType Leaf)) {
+    $rawToken = Get-Content -LiteralPath $tokenPath -Raw
+    if ($null -ne $rawToken) {
+        $token = $rawToken.Trim()
+    }
 }
 
 $headers = @{}

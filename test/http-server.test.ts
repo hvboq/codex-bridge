@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdtemp } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
+import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -97,6 +98,17 @@ class HttpFakeRunner implements StructuredRunner {
     if (prompt === 'FAIL') {
       options.onDelta?.('partial');
       throw new Error('synthetic generation failure');
+    }
+    if (prompt === 'LEAK_ERROR') {
+      throw new Error(
+        'Failed at C:\\Users\\alice\\token.txt with Authorization: Bearer local-secret\n    at secret (C:\\repo\\src\\main.ts:1:1)',
+      );
+    }
+    if (prompt === 'ENOENT_ERROR') {
+      throw Object.assign(
+        new Error("ENOENT: no such file or directory, open 'C:\\Users\\alice\\secret.txt'"),
+        { code: 'ENOENT', syscall: 'open' },
+      );
     }
     if (prompt === 'WAIT') {
       return new Promise<never>((_resolve, reject) => {
@@ -590,35 +602,349 @@ test('cancels a non-streaming Codex generation when the client disconnects', asy
   await eventually(() => runner.abortedPrompts.includes('WAIT'));
 });
 
-async function startFixture(context: TestContext): Promise<{
+test('blocks DNS rebinding, external origins, cross-site fetches, and invalid request URLs', async (context) => {
+  for (const localToken of ['local-secret', null]) {
+    const { port } = await startFixture(context, { localToken });
+
+    for (const badHost of ['evil.com:8765', '127.0.0.1.evil.com:8765', '127.0.0.1:99999']) {
+      for (const routePath of ['/', '/health', '/v1/models']) {
+        const res = await rawHttpRequest(port, {
+          path: routePath,
+          headers: {
+            host: badHost,
+            ...(localToken ? { authorization: 'Bearer ' + localToken } : {}),
+          },
+        });
+        assert.equal(res.status, 403, `expected 403 for Host=${badHost} on ${routePath}`);
+      }
+    }
+
+    for (const badOrigin of ['https://evil.com', 'null', 'http://localhost.evil.com']) {
+      const res = await rawHttpRequest(port, {
+        path: '/health',
+        headers: {
+          host: '127.0.0.1:' + port,
+          origin: badOrigin,
+        },
+      });
+      assert.equal(res.status, 403, `expected 403 for Origin=${badOrigin}`);
+    }
+
+    const crossSite = await rawHttpRequest(port, {
+      path: '/health',
+      headers: {
+        host: '127.0.0.1:' + port,
+        'sec-fetch-site': 'cross-site',
+      },
+    });
+    assert.equal(crossSite.status, 403);
+
+    const allowedOrigin = await rawHttpRequest(port, {
+      path: '/health',
+      headers: {
+        host: 'localhost:' + port,
+        origin: 'http://localhost:3000',
+      },
+    });
+    assert.equal(allowedOrigin.status, 200);
+    assert.equal(allowedOrigin.headers['access-control-allow-origin'], undefined);
+    assert.equal(allowedOrigin.headers['x-content-type-options'], 'nosniff');
+    assert.equal(allowedOrigin.headers['cache-control'], 'no-store');
+  }
+
+  const { port } = await startFixture(context);
+  const badUrl = await rawHttpRequest(port, {
+    path: '//evil.com/health',
+    headers: {
+      host: '127.0.0.1:' + port,
+      authorization: 'Bearer local-secret',
+    },
+  });
+  assert.equal(badUrl.status, 400);
+
+  const unauth = await rawHttpRequest(port, {
+    path: '/v1/models',
+    headers: { host: '127.0.0.1:' + port },
+  });
+  assert.equal(unauth.status, 401);
+  assert.equal(unauth.headers['www-authenticate'], 'Bearer');
+});
+
+test('enforces 413 body limits for both Content-Length and chunked uploads', async (context) => {
+  const { base, port } = await startFixture(context, { bodyLimitBytes: 128 });
+
+  const contentLengthOver = await rawHttpRequest(port, {
+    method: 'POST',
+    path: '/v1/chat/completions',
+    headers: {
+      host: '127.0.0.1:' + port,
+      authorization: 'Bearer local-secret',
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({
+      messages: [{ role: 'user', content: 'x'.repeat(256) }],
+    }),
+  });
+  assert.equal(contentLengthOver.status, 413);
+  assert.equal(
+    (JSON.parse(contentLengthOver.body) as { error: { type: string } }).error.type,
+    'invalid_request_error',
+  );
+
+  const fetchOver = await authorizedFetch(base + '/v1/chat/completions', {
+    method: 'POST',
+    body: JSON.stringify({
+      messages: [{ role: 'user', content: 'x'.repeat(512) }],
+    }),
+  });
+  assert.equal(fetchOver.status, 413);
+
+  const chunkedOver = await rawHttpRequest(port, {
+    method: 'POST',
+    path: '/v1/chat/completions',
+    headers: {
+      host: '127.0.0.1:' + port,
+      authorization: 'Bearer local-secret',
+      'content-type': 'application/json',
+      'transfer-encoding': 'chunked',
+    },
+    chunks: Array.from({ length: 10 }, () => Buffer.from('a'.repeat(32))),
+  });
+  assert.equal(chunkedOver.status, 413);
+  assert.equal(
+    (JSON.parse(chunkedOver.body) as { error: { type: string } }).error.type,
+    'invalid_request_error',
+  );
+});
+
+test('rejects store, parallel_tool_calls, and invalid metadata while preserving tools=disabled', async (context) => {
+  const { base } = await startFixture(context);
+  const invalidCases: Array<{ path: string; body: Record<string, unknown> }> = [
+    {
+      path: '/v1/chat/completions',
+      body: { store: true, messages: [{ role: 'user', content: 'Hi' }] },
+    },
+    {
+      path: '/v1/chat/completions',
+      body: { parallel_tool_calls: true, messages: [{ role: 'user', content: 'Hi' }] },
+    },
+    {
+      path: '/v1/chat/completions',
+      body: { tool_choice: 'auto', messages: [{ role: 'user', content: 'Hi' }] },
+    },
+    {
+      path: '/v1/responses',
+      body: { input: 'Hi', store: 'true' },
+    },
+    {
+      path: '/v1/responses',
+      body: { input: 'Hi', background: 'true' },
+    },
+    {
+      path: '/v1/responses',
+      body: { input: 'Hi', metadata: ['bad'] },
+    },
+    {
+      path: '/v1/responses',
+      body: { input: 'Hi', metadata: { count: 1 } },
+    },
+    {
+      path: '/v1/responses',
+      body: { input: 'Hi', metadata: { key: 'x'.repeat(513) } },
+    },
+  ];
+  for (const entry of invalidCases) {
+    const res = await authorizedFetch(base + entry.path, {
+      method: 'POST',
+      body: JSON.stringify(entry.body),
+    });
+    assert.equal(res.status, 400, entry.path + ': ' + JSON.stringify(entry.body));
+  }
+});
+
+test('redacts secrets, filesystem paths, OS errors, and stack traces across HTTP, SSE, and health', async (context) => {
+  const { base } = await startFixture(context, {
+    status: {
+      async getStatus() {
+        return {
+          ready: false,
+          authMode: null,
+          planType: null,
+          error: 'Auth failed Bearer health-secret-123 at C:\\Users\\alice\\auth.json',
+        };
+      },
+    },
+  });
+
+  const health = await fetch(base + '/health');
+  assert.equal(health.status, 503);
+  const healthJson = (await health.json()) as { error: string };
+  assert.doesNotMatch(healthJson.error, /health-secret-123|alice|auth\.json/);
+  assert.match(healthJson.error, /\[REDACTED\]/);
+  assert.match(healthJson.error, /\[path\]/);
+
+  const enoentRes = await authorizedFetch(base + '/v1/chat/completions', {
+    method: 'POST',
+    body: JSON.stringify({ messages: [{ role: 'user', content: 'ENOENT_ERROR' }] }),
+  });
+  assert.equal(enoentRes.status, 500);
+  const enoentJson = (await enoentRes.json()) as { error: { message: string } };
+  assert.equal(enoentJson.error.message, 'Internal server error');
+
+  const leakHttp = await authorizedFetch(base + '/v1/chat/completions', {
+    method: 'POST',
+    body: JSON.stringify({ messages: [{ role: 'user', content: 'LEAK_ERROR' }] }),
+  });
+  assert.equal(leakHttp.status, 500);
+  const leakHttpText = await leakHttp.text();
+  assert.doesNotMatch(leakHttpText, /local-secret|alice|main\.ts|at secret/);
+  assert.match(leakHttpText, /\[REDACTED\]/);
+  assert.match(leakHttpText, /\[path\]/);
+
+  const leakSse = await authorizedFetch(base + '/v1/responses', {
+    method: 'POST',
+    body: JSON.stringify({ stream: true, input: 'LEAK_ERROR' }),
+  });
+  const leakSseText = await leakSse.text();
+  assert.doesNotMatch(leakSseText, /local-secret|alice|main\.ts|at secret/);
+  assert.match(leakSseText, /\[REDACTED\]/);
+  assert.match(leakSseText, /\[path\]/);
+});
+
+async function startFixture(
+  context: TestContext,
+  options: {
+    localToken?: string | null;
+    bodyLimitBytes?: number;
+    status?: {
+      getStatus(): Promise<{
+        ready: boolean;
+        authMode: string | null;
+        planType: string | null;
+        error?: string;
+      }>;
+    };
+  } = {},
+): Promise<{
   base: string;
+  port: number;
   runner: HttpFakeRunner;
 }> {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'codex-bridge-http-test-'));
   const config = testConfig(directory);
+  if (options.bodyLimitBytes !== undefined) {
+    config.bodyLimitBytes = options.bodyLimitBytes;
+  }
   const cache = new TranslationCache(config.cacheFile, 100);
   await cache.initialize();
   const runner = new HttpFakeRunner();
   const translations = new TranslationService(config, runner, cache);
   const generations = new GenerationService(config, runner);
-  const status = {
+  const status = options.status ?? {
     async getStatus() {
       return { ready: true, authMode: 'chatgpt', planType: 'test' };
     },
   };
+  const localToken = options.localToken === undefined ? 'local-secret' : options.localToken;
   const server = createHttpServer(
     config,
-    'local-secret',
+    localToken,
     status,
     translations,
     generations,
   );
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-  context.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  context.after(async () => {
+    await new Promise<void>((resolve) => {
+      server.closeAllConnections?.();
+      server.close(() => resolve());
+    });
+    await rm(directory, { recursive: true, force: true });
+  });
+  const port = (server.address() as AddressInfo).port;
   return {
-    base: 'http://127.0.0.1:' + (server.address() as AddressInfo).port,
+    base: 'http://127.0.0.1:' + port,
+    port,
     runner,
   };
+}
+
+function rawHttpRequest(
+  port: number,
+  options: {
+    method?: string;
+    path?: string;
+    headers?: Record<string, string>;
+    chunks?: Array<string | Buffer>;
+    body?: string;
+  },
+): Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }> {
+  return new Promise((resolve, reject) => {
+    let responseReceived = false;
+    let settled = false;
+    const finish = (callback: () => void) => {
+      if (!settled) {
+        settled = true;
+        callback();
+      }
+    };
+
+    const req = http.request(
+      {
+        hostname: '127.0.0.1',
+        port,
+        method: options.method ?? 'GET',
+        path: options.path ?? '/',
+        headers: options.headers,
+        timeout: 5_000,
+      },
+      (res) => {
+        responseReceived = true;
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('end', () => {
+          finish(() =>
+            resolve({
+              status: res.statusCode ?? 0,
+              headers: res.headers,
+              body: Buffer.concat(chunks).toString('utf8'),
+            }),
+          );
+        });
+        res.on('error', (error) => finish(() => reject(error)));
+      },
+    );
+
+    req.on('timeout', () => req.destroy(new Error('HTTP test request timed out')));
+    req.on('error', (error) => {
+      if (!responseReceived) {
+        finish(() => reject(error));
+      }
+    });
+
+    if (options.chunks) {
+      let index = 0;
+      const writeNext = () => {
+        if (responseReceived || req.destroyed || req.writableEnded) {
+          return;
+        }
+        if (index >= options.chunks!.length) {
+          req.end();
+          return;
+        }
+        const chunk = options.chunks![index++]!;
+        req.write(chunk, (error) => {
+          if (!error && !responseReceived) {
+            setImmediate(writeNext);
+          }
+        });
+      };
+      writeNext();
+      return;
+    }
+
+    req.end(options.body);
+  });
 }
 
 function authorizedFetch(url: string, init: RequestInit = {}): Promise<Response> {

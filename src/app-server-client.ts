@@ -1,7 +1,9 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { mkdir } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import readline from 'node:readline';
 import type { AppConfig } from './config.js';
+import { redactSensitiveText, sanitizePublicErrorMessage } from './sanitize.js';
 import type {
   AppStatus,
   CodexModel,
@@ -97,6 +99,65 @@ export class ModelUnavailableError extends Error {
 const MODEL_CACHE_TTL_MS = 60_000;
 const GPT_56_MODEL_PATTERN = /^gpt-5\.6(?:-|$)/i;
 const DEFAULT_MODEL_ALIASES = new Set(['codex-bridge', 'codex-translator']);
+const ALLOWED_CHILD_ENV_NAMES = new Set([
+  'ALL_PROXY',
+  'APPDATA',
+  'CODEX_HOME',
+  'COMMONPROGRAMFILES',
+  'COMMONPROGRAMFILES(X86)',
+  'COMPUTERNAME',
+  'COMSPEC',
+  'CURL_CA_BUNDLE',
+  'HOME',
+  'HOMEDRIVE',
+  'HOMEPATH',
+  'HTTPS_PROXY',
+  'HTTP_PROXY',
+  'LANG',
+  'LC_ALL',
+  'LC_CTYPE',
+  'LOCALAPPDATA',
+  'LOGNAME',
+  'NO_COLOR',
+  'NO_PROXY',
+  'NODE_EXTRA_CA_CERTS',
+  'NUMBER_OF_PROCESSORS',
+  'OS',
+  'PATH',
+  'PATHEXT',
+  'PROCESSOR_ARCHITECTURE',
+  'PROGRAMDATA',
+  'PROGRAMFILES',
+  'PROGRAMFILES(X86)',
+  'REQUESTS_CA_BUNDLE',
+  'SSL_CERT_DIR',
+  'SSL_CERT_FILE',
+  'SYSTEMDRIVE',
+  'SYSTEMROOT',
+  'TEMP',
+  'TMP',
+  'TMPDIR',
+  'TZ',
+  'USER',
+  'USERNAME',
+  'USERPROFILE',
+  'WINDIR',
+  'XDG_CACHE_HOME',
+  'XDG_CONFIG_HOME',
+  'XDG_DATA_HOME',
+  'XDG_RUNTIME_DIR',
+]);
+
+export function buildCodexChildEnv(sourceEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(sourceEnv)) {
+    if (value !== undefined && ALLOWED_CHILD_ENV_NAMES.has(key.toUpperCase())) {
+      env[key] = value;
+    }
+  }
+  env.CODEX_INTERNAL_ORIGINATOR_OVERRIDE = 'codex_bridge';
+  return env;
+}
 
 export function appServerStartupTimeoutMs(requestTimeoutMs: number): number {
   return Math.max(20_000, requestTimeoutMs);
@@ -128,7 +189,7 @@ export class CodexAppServerClient implements StructuredRunner {
         ready: false,
         authMode: null,
         planType: null,
-        error: errorMessage(error),
+        error: sanitizePublicErrorMessage(error),
       };
     }
   }
@@ -366,7 +427,7 @@ export class CodexAppServerClient implements StructuredRunner {
         ready: false,
         authMode: null,
         planType: null,
-        error: normalized.message,
+        error: sanitizePublicErrorMessage(normalized),
       };
       this.failAll(normalized);
       throw normalized;
@@ -377,13 +438,12 @@ export class CodexAppServerClient implements StructuredRunner {
 
   private async startInternal(): Promise<void> {
     this.stopping = false;
+    await mkdir(this.config.runtimeDirectory, { recursive: true });
     const require = createRequire(import.meta.url);
     const launcher = require.resolve('@openai/codex/bin/codex.js');
     const child = spawn(process.execPath, [launcher, 'app-server', '--listen', 'stdio://'], {
-      env: {
-        ...process.env,
-        CODEX_INTERNAL_ORIGINATOR_OVERRIDE: 'codex_bridge',
-      },
+      cwd: this.config.runtimeDirectory,
+      env: buildCodexChildEnv(process.env),
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });
@@ -392,7 +452,7 @@ export class CodexAppServerClient implements StructuredRunner {
     this.lineReader = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
     this.lineReader.on('line', (line) => this.handleLine(line));
     child.stderr.on('data', (chunk: Buffer) => {
-      const message = chunk.toString('utf8').trim();
+      const message = redactSensitiveText(chunk.toString('utf8'));
       if (message) {
         this.log('[codex] ' + message);
       }
@@ -703,7 +763,7 @@ export class CodexAppServerClient implements StructuredRunner {
       ready: false,
       authMode: null,
       planType: null,
-      error: error.message,
+      error: sanitizePublicErrorMessage(error),
     };
     this.failAll(error);
     this.startPromise = null;
@@ -720,10 +780,6 @@ export class CodexAppServerClient implements StructuredRunner {
       this.rejectTurn(threadId, error);
     }
   }
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }
 
 export function normalizeGpt56Models(values: readonly unknown[]): CodexModel[] {

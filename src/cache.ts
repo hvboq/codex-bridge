@@ -71,7 +71,10 @@ export class TranslationCache {
 
     const record: CacheRecord = { key, value, createdAt: new Date().toISOString() };
     const operation = this.writeChain.catch(() => undefined).then(async () => {
-      await appendFile(this.filePath, JSON.stringify(record) + '\n', 'utf8');
+      await appendFile(this.filePath, JSON.stringify(record) + '\n', {
+        encoding: 'utf8',
+        mode: 0o600,
+      });
       this.diskEntries += 1;
       if (this.diskEntries >= this.maxEntries * 2) {
         await this.compact();
@@ -101,7 +104,7 @@ export class TranslationCache {
     const contents = Array.from(this.values, ([key, value]) =>
       JSON.stringify({ key, value, createdAt: now }),
     ).join('\n') + '\n';
-    await writeFile(tempPath, contents, 'utf8');
+    await writeFile(tempPath, contents, { encoding: 'utf8', mode: 0o600 });
     await rm(this.filePath, { force: true });
     await rename(tempPath, this.filePath);
     this.diskEntries = this.values.size;

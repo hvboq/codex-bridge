@@ -20,6 +20,9 @@ if (-not (Get-Command npm.cmd -ErrorAction SilentlyContinue)) {
 
 $packageJson = Get-Content -LiteralPath (Join-Path $root "package.json") -Raw | ConvertFrom-Json
 $packageVersion = [string]$packageJson.version
+if ($packageVersion -notmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$') {
+    throw "Invalid package version format in package.json: $packageVersion"
+}
 $releaseVersion = if ($Version) { $Version.TrimStart("v") } else { $packageVersion }
 if ($releaseVersion -ne $packageVersion) {
     throw "Release version $releaseVersion does not match package.json version $packageVersion."
@@ -73,18 +76,29 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 $nodeVersion = (& node.exe -p "process.versions.node").Trim()
+if ($nodeVersion -notmatch '^\d+\.\d+\.\d+$') {
+    throw "Invalid Node.js version string: $nodeVersion"
+}
 $nodeArchiveName = "node-v$nodeVersion-win-x64.zip"
 $nodeBaseUrl = "https://nodejs.org/dist/v$nodeVersion"
 $nodeArchive = Join-Path $releaseRoot $nodeArchiveName
 $nodeChecksums = Join-Path $releaseRoot "SHASUMS256.txt"
+$tlsProtocols = [Net.SecurityProtocolType]::Tls12
+if ([Enum]::GetNames([Net.SecurityProtocolType]) -contains "Tls13") {
+    $tlsProtocols = $tlsProtocols -bor [Net.SecurityProtocolType]::Tls13
+}
+[Net.ServicePointManager]::SecurityProtocol = $tlsProtocols
 Write-Host "Downloading Node.js $nodeVersion portable runtime..."
 Invoke-WebRequest -UseBasicParsing -Uri "$nodeBaseUrl/$nodeArchiveName" -OutFile $nodeArchive
 Invoke-WebRequest -UseBasicParsing -Uri "$nodeBaseUrl/SHASUMS256.txt" -OutFile $nodeChecksums
-$checksumLine = Get-Content -LiteralPath $nodeChecksums | Where-Object { $_ -match "\s+$([regex]::Escape($nodeArchiveName))$" } | Select-Object -First 1
+$checksumLine = Get-Content -LiteralPath $nodeChecksums | Where-Object { $_ -match "^[0-9a-fA-F]{64}\s+\*?$([regex]::Escape($nodeArchiveName))$" } | Select-Object -First 1
 if (-not $checksumLine) {
     throw "Node.js checksum was not found for $nodeArchiveName."
 }
 $expectedNodeHash = ($checksumLine -split "\s+")[0].ToLowerInvariant()
+if ($expectedNodeHash -notmatch '^[0-9a-f]{64}$') {
+    throw "Invalid Node.js SHA-256 checksum format."
+}
 $actualNodeHash = (Get-FileHash -LiteralPath $nodeArchive -Algorithm SHA256).Hash.ToLowerInvariant()
 if ($actualNodeHash -ne $expectedNodeHash) {
     throw "Node.js archive checksum mismatch."
@@ -96,10 +110,21 @@ $nodeDistribution = Get-ChildItem -LiteralPath $nodeExtractRoot -Directory | Sel
 if (-not $nodeDistribution) {
     throw "The Node.js archive did not contain a distribution directory."
 }
-Copy-Item -LiteralPath (Join-Path $nodeDistribution.FullName "node.exe") -Destination $runtimeRoot
-Copy-Item -LiteralPath (Join-Path $nodeDistribution.FullName "LICENSE") -Destination (Join-Path $licenseRoot "Node.js-LICENSE.txt")
+$nodeExtractPrefix = [IO.Path]::GetFullPath($nodeExtractRoot).TrimEnd("\") + "\"
+$nodeDistributionFull = [IO.Path]::GetFullPath($nodeDistribution.FullName)
+if (-not $nodeDistributionFull.StartsWith($nodeExtractPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+    throw "Extracted Node.js directory escaped extraction root."
+}
+$extractedNodeExe = Join-Path $nodeDistributionFull "node.exe"
+if (-not (Test-Path -LiteralPath $extractedNodeExe -PathType Leaf)) {
+    throw "Extracted Node.js executable was not found."
+}
+Copy-Item -LiteralPath $extractedNodeExe -Destination $runtimeRoot
+Copy-Item -LiteralPath (Join-Path $nodeDistributionFull "LICENSE") -Destination (Join-Path $licenseRoot "Node.js-LICENSE.txt")
 
-Copy-Item -Path (Join-Path $root "packaging\windows\*") -Destination $packageRoot -Recurse
+Get-ChildItem -LiteralPath (Join-Path $root "packaging\windows") | ForEach-Object {
+    Copy-Item -LiteralPath $_.FullName -Destination $packageRoot -Recurse
+}
 Copy-Item -LiteralPath (Join-Path $root "config.example.ps1") -Destination $packageRoot
 Copy-Item -LiteralPath (Join-Path $root "LICENSE") -Destination $packageRoot
 Copy-Item -LiteralPath (Join-Path $root "THIRD_PARTY_NOTICES.md") -Destination $packageRoot

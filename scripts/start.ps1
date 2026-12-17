@@ -4,7 +4,7 @@ $root = Split-Path -Parent $PSScriptRoot
 Set-Location -LiteralPath $root
 
 $configFile = Join-Path $root "config.ps1"
-if (Test-Path -LiteralPath $configFile) {
+if (Test-Path -LiteralPath $configFile -PathType Leaf) {
     . $configFile
 }
 

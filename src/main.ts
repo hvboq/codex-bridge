@@ -6,6 +6,7 @@ import { CodexAppServerClient } from './app-server-client.js';
 import { TranslationService } from './translation-service.js';
 import { GenerationService } from './generation-service.js';
 import { createHttpServer } from './http-server.js';
+import { redactSensitiveText } from './sanitize.js';
 
 async function main(): Promise<void> {
   const config = loadConfig();
@@ -72,6 +73,7 @@ async function main(): Promise<void> {
 }
 
 main().catch((error) => {
-  console.error(error instanceof Error ? error.stack ?? error.message : String(error));
+  const message = error instanceof Error ? error.stack ?? error.message : String(error);
+  console.error(redactSensitiveText(message, [], { preserveNewlines: true }));
   process.exitCode = 1;
 });

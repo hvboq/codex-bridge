@@ -7,6 +7,7 @@ import { UnsupportedModelError, type StructuredRunner } from '../src/app-server-
 import { TranslationCache } from '../src/cache.js';
 import type { AppConfig } from '../src/config.js';
 import { InputError, TranslationService } from '../src/translation-service.js';
+import { protectPlaceholders, restorePlaceholders } from '../src/placeholders.js';
 import type { CodexModel, CodexModelSelection } from '../src/types.js';
 
 const TEST_MODELS: CodexModel[] = [
@@ -213,6 +214,79 @@ test('recovers the persistent cache queue after a write failure', async () => {
   await mkdir(cacheDirectory, { recursive: true });
   await cache.set('second', 'two');
   assert.match(await readFile(cacheFile, 'utf8'), /"key":"second"/);
+});
+
+test('protectPlaceholders avoids ReDoS and restorePlaceholders preserves dollar replacement patterns', () => {
+  const adversarial = [
+    '{' + 'a'.repeat(11_999),
+    '%' + '0'.repeat(11_998) + '!',
+    '<a'.repeat(6_000),
+    '[a'.repeat(6_000),
+  ];
+  const startedAt = performance.now();
+  for (const input of adversarial) {
+    const protectedText = protectPlaceholders(input);
+    assert.equal(protectedText.placeholders.length, 0);
+  }
+  assert.ok(performance.now() - startedAt < 500, 'placeholder protection exceeded ReDoS budget');
+
+  const source = '{a:$&} {b:$$5} <tag data="$\'"> %1$s';
+  const protectedTokens = protectPlaceholders(source);
+  assert.equal(protectedTokens.placeholders.length, 4);
+  assert.equal(
+    restorePlaceholders(protectedTokens.text, protectedTokens.placeholders),
+    source,
+  );
+
+  assert.throws(
+    () => restorePlaceholders('unexpected __CXPH_0123456789X_0__', []),
+    /unknown protected placeholder/i,
+  );
+});
+
+test('rejects oversized translation metadata and oversized structured model outputs', async (context) => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'codex-bridge-bounds-test-'));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  const config = { ...testConfig(directory), maxTextChars: 50 };
+  const cache = new TranslationCache(config.cacheFile, 100);
+  await cache.initialize();
+  const runner = new FakeRunner();
+  const service = new TranslationService(config, runner, cache);
+
+  await assert.rejects(
+    service.translate({ text: 'ok', source: 'x'.repeat(65) }),
+    (error: unknown) => error instanceof InputError,
+  );
+  await assert.rejects(
+    service.translate({ text: 'ok', target: 'x'.repeat(65) }),
+    (error: unknown) => error instanceof InputError,
+  );
+  await assert.rejects(
+    service.translate({ text: 'ok', style: 'x'.repeat(257) }),
+    (error: unknown) => error instanceof InputError,
+  );
+  await assert.rejects(
+    service.translate({ text: 'ok', context: ['x'.repeat(51)] }),
+    (error: unknown) => error instanceof InputError,
+  );
+  const largeGlossary: Record<string, string> = {};
+  for (let index = 0; index < 201; index += 1) {
+    largeGlossary['k' + index] = 'v';
+  }
+  await assert.rejects(
+    service.translate({ text: 'ok', glossary: largeGlossary }),
+    (error: unknown) => error instanceof InputError,
+  );
+  await assert.rejects(
+    service.translate({ text: 'ok', glossary: { term: 'x'.repeat(50) } }),
+    (error: unknown) => error instanceof InputError,
+  );
+
+  runner.runStructured = async () => JSON.stringify({ translations: ['x'.repeat(1000)] });
+  await assert.rejects(
+    service.translate({ text: 'ok' }),
+    /exceeded the configured safety limit/i,
+  );
 });
 
 function testConfig(directory: string): AppConfig {

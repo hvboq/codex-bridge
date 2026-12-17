@@ -1,8 +1,8 @@
-$ErrorActionPreference = "Stop"
+﻿$ErrorActionPreference = "Stop"
 
 $root = Split-Path -Parent $PSScriptRoot
 $configFile = Join-Path $root "config.ps1"
-if (Test-Path -LiteralPath $configFile) {
+if (Test-Path -LiteralPath $configFile -PathType Leaf) {
     . $configFile
 }
 if (-not $env:CODEX_BRIDGE_HOME -and -not $env:CODEX_TRANSLATOR_HOME) {
@@ -40,9 +40,17 @@ Write-Host ""
 Write-Host "Codex Bridge를 시작합니다." -ForegroundColor Green
 Write-Host "이 창을 닫으면 로컬 API 서버도 종료됩니다. 종료하려면 Ctrl+C를 누르세요."
 Write-Host "로컬 API Key는 'Copy Local API Key.cmd'로 복사할 수 있습니다."
-$hostName = Get-EnvValue "CODEX_BRIDGE_HOST" "CODEX_TRANSLATOR_HOST" "127.0.0.1"
+$hostName = (Get-EnvValue "CODEX_BRIDGE_HOST" "CODEX_TRANSLATOR_HOST" "127.0.0.1").Trim().ToLowerInvariant()
+if ($hostName -notin @("127.0.0.1", "::1", "localhost")) {
+    throw "For safety, CODEX_BRIDGE_HOST must be a loopback address."
+}
 $uriHost = if ($hostName -eq "::1") { "[::1]" } else { $hostName }
-$port = Get-EnvValue "CODEX_BRIDGE_PORT" "CODEX_TRANSLATOR_PORT" "8765"
+$rawPort = (Get-EnvValue "CODEX_BRIDGE_PORT" "CODEX_TRANSLATOR_PORT" "8765").Trim()
+$portNumber = 0
+if (-not [int]::TryParse($rawPort, [ref]$portNumber) -or $portNumber -lt 1 -or $portNumber -gt 65535) {
+    throw "CODEX_BRIDGE_PORT must be an integer between 1 and 65535."
+}
+$port = [string]$portNumber
 Write-Host "OpenAI 호환 Base URL: http://$($uriHost):$port/v1"
 Write-Host ""
 
