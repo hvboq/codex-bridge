@@ -8,6 +8,7 @@ import {
   normalizeReasoningEffort,
   type PreparedGeneration,
 } from './generation-service.js';
+import { sanitizePublicErrorMessage } from './sanitize.js';
 import { InputError, TranslationService } from './translation-service.js';
 import type {
   CodexModel,
@@ -27,6 +28,23 @@ interface StatusProvider {
 
 type JsonObject = Record<string, unknown>;
 
+class PayloadTooLargeError extends Error {
+  constructor(message = 'Request body is too large') {
+    super(message);
+    this.name = 'PayloadTooLargeError';
+  }
+}
+
+class RequestTimeoutError extends Error {
+  constructor(message = 'Request body timed out') {
+    super(message);
+    this.name = 'RequestTimeoutError';
+  }
+}
+
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);
+const LOOPBACK_HOST_PATTERN = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::([1-9]\d{0,4}))?$/i;
+
 export function createHttpServer(
   config: AppConfig,
   localToken: string | null,
@@ -34,8 +52,11 @@ export function createHttpServer(
   translations: TranslationService,
   generations: GenerationService,
 ): http.Server {
+  const extraSecrets = localToken ? [localToken] : [];
   const server = http.createServer((request, response) => {
-    void route(request, response).catch((error) => sendError(response, error));
+    void route(request, response).catch((error) =>
+      sendError(response, error, extraSecrets, request),
+    );
   });
   server.requestTimeout = config.requestTimeoutMs + 10_000;
   server.headersTimeout = 15_000;
@@ -43,8 +64,32 @@ export function createHttpServer(
   return server;
 
   async function route(request: IncomingMessage, response: ServerResponse): Promise<void> {
+    if (!isAllowedLoopbackHost(request.headers.host)) {
+      sendJson(response, 403, {
+        error: { message: 'Forbidden Host header', type: 'forbidden_error' },
+      });
+      return;
+    }
+    if (request.headers.origin !== undefined && !isAllowedLoopbackOrigin(request.headers.origin)) {
+      sendJson(response, 403, {
+        error: { message: 'Forbidden Origin header', type: 'forbidden_error' },
+      });
+      return;
+    }
+    const secFetchSite = request.headers['sec-fetch-site'];
+    if (
+      request.headers.origin === undefined &&
+      typeof secFetchSite === 'string' &&
+      secFetchSite.split(',').some((value) => value.trim().toLowerCase() === 'cross-site')
+    ) {
+      sendJson(response, 403, {
+        error: { message: 'Cross-site browser requests are forbidden', type: 'forbidden_error' },
+      });
+      return;
+    }
+
     const method = request.method ?? 'GET';
-    const pathname = new URL(request.url ?? '/', 'http://localhost').pathname;
+    const pathname = parseRequestPathname(request.url);
 
     if (method === 'GET' && pathname === '/') {
       sendJson(response, 200, {
@@ -68,15 +113,20 @@ export function createHttpServer(
         engine: 'codex-app-server',
         auth_mode: status.authMode,
         plan_type: status.planType,
-        error: status.error,
+        error: status.error ? sanitizePublicErrorMessage(status.error, extraSecrets) : undefined,
       });
       return;
     }
 
     if (!tokenMatches(localToken, request.headers.authorization)) {
-      sendJson(response, 401, {
-        error: { message: 'Missing or invalid local bearer token', type: 'authentication_error' },
-      });
+      sendJson(
+        response,
+        401,
+        {
+          error: { message: 'Missing or invalid local bearer token', type: 'authentication_error' },
+        },
+        { 'WWW-Authenticate': 'Bearer' },
+      );
       return;
     }
 
@@ -102,7 +152,11 @@ export function createHttpServer(
     }
 
     if (method === 'POST' && (pathname === '/translate' || pathname === '/v1/translate')) {
-      const body = await readJson<TranslationRequest>(request, config.bodyLimitBytes);
+      const body = await readJson<TranslationRequest>(
+        request,
+        config.bodyLimitBytes,
+        config.requestTimeoutMs,
+      );
       const result = await translations.translate(body);
       const isSingle = typeof body.text === 'string';
       sendJson(response, 200, {
@@ -117,14 +171,21 @@ export function createHttpServer(
     }
 
     if (method === 'POST' && pathname === '/v1/chat/completions') {
-      const body = await readObject(request, config.bodyLimitBytes);
+      const body = await readObject(request, config.bodyLimitBytes, config.requestTimeoutMs);
       const advisoryParameters = validateChatRequest(body);
       const reasoning = parseChatReasoning(body);
       const prepared = await generations.prepareChat(body.messages, body.model, reasoning);
       setAdvisoryParametersHeader(response, advisoryParameters);
       setReasoningHeaders(response, prepared);
       if (body.stream === true) {
-        await streamChatCompletion(request, response, generations, prepared, body);
+        await streamChatCompletion(
+          request,
+          response,
+          generations,
+          prepared,
+          body,
+          extraSecrets,
+        );
       } else {
         const abortController = requestAbortController(request, response);
         const result = await generations.generate(prepared, { signal: abortController.signal });
@@ -134,7 +195,7 @@ export function createHttpServer(
     }
 
     if (method === 'POST' && pathname === '/v1/responses') {
-      const body = await readObject(request, config.bodyLimitBytes);
+      const body = await readObject(request, config.bodyLimitBytes, config.requestTimeoutMs);
       const advisoryParameters = validateResponsesRequest(body);
       const reasoning = parseResponsesReasoning(body);
       const prepared = await generations.prepareResponse(
@@ -146,7 +207,7 @@ export function createHttpServer(
       setAdvisoryParametersHeader(response, advisoryParameters);
       setReasoningHeaders(response, prepared);
       if (body.stream === true) {
-        await streamResponse(request, response, generations, prepared, body);
+        await streamResponse(request, response, generations, prepared, body, extraSecrets);
       } else {
         const abortController = requestAbortController(request, response);
         const result = await generations.generate(prepared, { signal: abortController.signal });
@@ -174,32 +235,94 @@ export function createHttpServer(
   }
 }
 
-async function readObject(request: IncomingMessage, limit: number): Promise<JsonObject> {
-  const value = await readJson<unknown>(request, limit);
+async function readObject(
+  request: IncomingMessage,
+  limit: number,
+  timeoutMs: number,
+): Promise<JsonObject> {
+  const value = await readJson<unknown>(request, limit, timeoutMs);
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     throw new InputError('Request body must be an object');
   }
   return value as JsonObject;
 }
 
-async function readJson<T>(request: IncomingMessage, limit: number): Promise<T> {
-  const contentLength = Number(request.headers['content-length'] ?? 0);
-  if (Number.isFinite(contentLength) && contentLength > limit) {
-    throw new InputError('Request body is too large');
+async function readJson<T>(
+  request: IncomingMessage,
+  limit: number,
+  timeoutMs: number,
+): Promise<T> {
+  const rawContentLength = request.headers['content-length'];
+  if (rawContentLength !== undefined) {
+    const contentLength = Number(rawContentLength);
+    if (!Number.isFinite(contentLength) || contentLength < 0) {
+      throw new InputError('Content-Length header is invalid');
+    }
+    if (contentLength > limit) {
+      throw new PayloadTooLargeError();
+    }
   }
 
-  const chunks: Buffer[] = [];
-  let size = 0;
-  for await (const chunk of request) {
-    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    size += buffer.length;
-    if (size > limit) {
-      throw new InputError('Request body is too large');
-    }
-    chunks.push(buffer);
-  }
+  const bodyTimeoutMs = Math.min(timeoutMs, 30_000);
+  const rawBody = await new Promise<Buffer>((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    let settled = false;
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      request.off('data', onData);
+      request.off('end', onEnd);
+      request.off('error', onError);
+      request.off('aborted', onAborted);
+    };
+
+    const fail = (error: Error) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      reject(error);
+    };
+
+    const timer = setTimeout(() => {
+      fail(new RequestTimeoutError());
+    }, bodyTimeoutMs);
+
+    const onData = (chunk: Buffer | string) => {
+      if (settled) {
+        return;
+      }
+      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      size += buffer.length;
+      if (size > limit) {
+        fail(new PayloadTooLargeError());
+        return;
+      }
+      chunks.push(buffer);
+    };
+
+    const onEnd = () => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      resolve(Buffer.concat(chunks));
+    };
+
+    const onError = (error: Error) => fail(error);
+    const onAborted = () => fail(new InputError('Request body was aborted'));
+
+    request.on('data', onData);
+    request.once('end', onEnd);
+    request.once('error', onError);
+    request.once('aborted', onAborted);
+  });
+
   try {
-    return JSON.parse(Buffer.concat(chunks).toString('utf8')) as T;
+    return JSON.parse(rawBody.toString('utf8')) as T;
   } catch {
     throw new InputError('Request body must be valid JSON');
   }
@@ -221,6 +344,16 @@ function validateChatRequest(body: JsonObject): string[] {
   }
   if (body.tool_choice !== undefined && body.tool_choice !== 'none') {
     throw new InputError('Only tool_choice="none" is supported');
+  }
+  if (body.store !== undefined && body.store !== null && body.store !== false) {
+    throw new InputError('Stored completions are not supported');
+  }
+  if (
+    body.parallel_tool_calls !== undefined &&
+    body.parallel_tool_calls !== null &&
+    body.parallel_tool_calls !== false
+  ) {
+    throw new InputError('parallel_tool_calls is not supported');
   }
   rejectPresent(body, [
     'functions',
@@ -285,10 +418,10 @@ function validateResponsesRequest(body: JsonObject): string[] {
   if (!Object.hasOwn(body, 'input')) {
     throw new InputError('input is required');
   }
-  if (body.store === true) {
+  if (body.store !== undefined && body.store !== null && body.store !== false) {
     throw new InputError('Stored responses are not supported');
   }
-  if (body.background === true) {
+  if (body.background !== undefined && body.background !== null && body.background !== false) {
     throw new InputError('Background responses are not supported');
   }
   if (body.tools !== undefined && (!Array.isArray(body.tools) || body.tools.length > 0)) {
@@ -303,6 +436,7 @@ function validateResponsesRequest(body: JsonObject): string[] {
   if (body.truncation !== undefined && body.truncation !== 'disabled') {
     throw new InputError('Only truncation="disabled" is supported');
   }
+  validateMetadata(body.metadata);
   rejectPresent(body, [
     'previous_response_id',
     'conversation',
@@ -472,6 +606,7 @@ async function streamChatCompletion(
   generations: GenerationService,
   prepared: PreparedGeneration,
   requestBody: JsonObject,
+  extraSecrets: readonly string[],
 ): Promise<void> {
   const id = 'chatcmpl-' + randomUUID();
   const created = Math.floor(Date.now() / 1000);
@@ -521,9 +656,15 @@ async function streamChatCompletion(
     if (!response.headersSent) {
       throw error;
     }
-    if (!response.destroyed) {
-      writeSseData(response, { error: streamErrorBody(error) });
-      response.end();
+    if (!response.destroyed && !response.writableEnded && !abortController.signal.aborted) {
+      try {
+        writeSseData(response, { error: streamErrorBody(error, extraSecrets) });
+        response.end();
+      } catch {
+        response.destroy();
+      }
+    } else if (!response.destroyed) {
+      response.destroy();
     }
   }
 }
@@ -551,6 +692,7 @@ async function streamResponse(
   generations: GenerationService,
   prepared: PreparedGeneration,
   requestBody: JsonObject,
+  extraSecrets: readonly string[],
 ): Promise<void> {
   const ids = responseIds();
   const abortController = requestAbortController(request, response);
@@ -658,22 +800,29 @@ async function streamResponse(
     if (!response.headersSent) {
       throw error;
     }
-    if (!response.destroyed) {
-      event('error', {
-        code: 'codex_bridge_error',
-        message: errorMessage(error),
-        param: null,
-      });
-      event('response.failed', {
-        response: createFailedResponse(
-          ids,
-          prepared.model.id,
-          requestBody,
-          prepared.reasoningEffort,
-          error,
-        ),
-      });
-      response.end();
+    if (!response.destroyed && !response.writableEnded && !abortController.signal.aborted) {
+      try {
+        event('error', {
+          code: 'codex_bridge_error',
+          message: sanitizePublicErrorMessage(error, extraSecrets),
+          param: null,
+        });
+        event('response.failed', {
+          response: createFailedResponse(
+            ids,
+            prepared.model.id,
+            requestBody,
+            prepared.reasoningEffort,
+            error,
+            extraSecrets,
+          ),
+        });
+        response.end();
+      } catch {
+        response.destroy();
+      }
+    } else if (!response.destroyed) {
+      response.destroy();
     }
   }
 }
@@ -727,7 +876,9 @@ function createResponseObject(
     truncation: 'disabled',
     usage: completed ? toResponseUsage(usage) : null,
     metadata:
-      requestBody.metadata && typeof requestBody.metadata === 'object'
+      requestBody.metadata &&
+      typeof requestBody.metadata === 'object' &&
+      !Array.isArray(requestBody.metadata)
         ? requestBody.metadata
         : {},
   };
@@ -739,6 +890,7 @@ function createFailedResponse(
   requestBody: JsonObject,
   reasoningEffort: string,
   error: unknown,
+  extraSecrets: readonly string[],
 ): JsonObject {
   return {
     ...createResponseObject(
@@ -752,7 +904,7 @@ function createFailedResponse(
     ),
     status: 'failed',
     completed_at: Math.floor(Date.now() / 1000),
-    error: { code: 'codex_bridge_error', message: errorMessage(error) },
+    error: { code: 'codex_bridge_error', message: sanitizePublicErrorMessage(error, extraSecrets) },
   };
 }
 
@@ -822,9 +974,10 @@ function requestAbortController(
 function startSse(response: ServerResponse): void {
   response.writeHead(200, {
     'Content-Type': 'text/event-stream; charset=utf-8',
-    'Cache-Control': 'no-cache',
+    'Cache-Control': 'no-cache, no-store',
     Connection: 'keep-alive',
     'X-Accel-Buffering': 'no',
+    'X-Content-Type-Options': 'nosniff',
   });
   response.flushHeaders();
 }
@@ -847,7 +1000,12 @@ function writeResponseEvent(response: ServerResponse, value: JsonObject): void {
   }
 }
 
-function sendJson(response: ServerResponse, statusCode: number, value: unknown): void {
+function sendJson(
+  response: ServerResponse,
+  statusCode: number,
+  value: unknown,
+  extraHeaders: Record<string, string> = {},
+): void {
   if (response.destroyed) {
     return;
   }
@@ -860,6 +1018,8 @@ function sendJson(response: ServerResponse, statusCode: number, value: unknown):
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': Buffer.byteLength(body),
     'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    ...extraHeaders,
   });
   response.end(body);
 }
@@ -898,40 +1058,153 @@ function toModelResponse(model: CodexModel): JsonObject {
   };
 }
 
-function streamErrorBody(error: unknown): JsonObject {
+function streamErrorBody(error: unknown, extraSecrets: readonly string[]): JsonObject {
   return {
-    message: errorMessage(error),
+    message: sanitizePublicErrorMessage(error, extraSecrets),
     type: 'codex_bridge_error',
     code: 'codex_bridge_error',
   };
 }
 
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+function isAllowedLoopbackHost(hostHeader: unknown): boolean {
+  if (typeof hostHeader !== 'string') {
+    return false;
+  }
+  const match = LOOPBACK_HOST_PATTERN.exec(hostHeader);
+  if (!match) {
+    return false;
+  }
+  const portString = match[1];
+  if (portString !== undefined) {
+    const port = Number(portString);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      return false;
+    }
+  }
+  return true;
 }
 
-function sendError(response: ServerResponse, error: unknown): void {
-  if (response.headersSent) {
-    response.end();
+function isAllowedLoopbackOrigin(originHeader: unknown): boolean {
+  if (typeof originHeader !== 'string') {
+    return false;
+  }
+  try {
+    const parsed = new URL(originHeader);
+    return (
+      parsed.origin === originHeader &&
+      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+      LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())
+    );
+  } catch {
+    return false;
+  }
+}
+
+function parseRequestPathname(rawUrl: string | undefined): string {
+  const value = rawUrl ?? '/';
+  if (!value.startsWith('/') || value.startsWith('//')) {
+    throw new InputError('Request URL is invalid');
+  }
+  try {
+    const parsed = new URL(value, 'http://127.0.0.1');
+    if (parsed.origin !== 'http://127.0.0.1') {
+      throw new InputError('Request URL is invalid');
+    }
+    return parsed.pathname;
+  } catch {
+    throw new InputError('Request URL is invalid');
+  }
+}
+
+function validateMetadata(value: unknown): void {
+  if (value === undefined || value === null) {
     return;
   }
-  const message = errorMessage(error);
-  const status =
-    error instanceof InputError || error instanceof UnsupportedModelError
-      ? 400
-      : error instanceof ModelUnavailableError
-        ? 503
-        : /timed out/i.test(message)
-          ? 504
-          : /not authenticated|login|unauthorized/i.test(message)
-            ? 503
-            : /queue is full/i.test(message)
-              ? 429
-              : 500;
-  sendJson(response, status, {
-    error: {
-      message,
-      type: status === 400 ? 'invalid_request_error' : 'codex_bridge_error',
-    },
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new InputError('metadata must be a plain object or null');
+  }
+  const entries = Object.entries(value as Record<string, unknown>);
+  if (entries.length > 16) {
+    throw new InputError('metadata supports at most 16 entries');
+  }
+  for (const [key, entryValue] of entries) {
+    if (key.length > 64) {
+      throw new InputError('metadata keys must be at most 64 characters');
+    }
+    if (typeof entryValue !== 'string' || entryValue.length > 512) {
+      throw new InputError('metadata values must be strings of at most 512 characters');
+    }
+  }
+}
+
+function sendError(
+  response: ServerResponse,
+  error: unknown,
+  extraSecrets: readonly string[],
+  request?: IncomingMessage,
+): void {
+  if (response.headersSent) {
+    if (!response.destroyed) {
+      response.end();
+    }
+    return;
+  }
+  const message = sanitizePublicErrorMessage(error, extraSecrets);
+  const extraHeaders: Record<string, string> = {};
+  let status: number;
+  let type = 'codex_bridge_error';
+  if (error instanceof PayloadTooLargeError) {
+    status = 413;
+    type = 'invalid_request_error';
+    scheduleConnectionTeardown(request, response, extraHeaders);
+  } else if (error instanceof RequestTimeoutError) {
+    status = 408;
+    scheduleConnectionTeardown(request, response, extraHeaders);
+  } else if (error instanceof InputError || error instanceof UnsupportedModelError) {
+    status = 400;
+    type = 'invalid_request_error';
+  } else if (error instanceof ModelUnavailableError) {
+    status = 503;
+  } else if (/timed out/i.test(message)) {
+    status = 504;
+  } else if (/not authenticated|login|unauthorized/i.test(message)) {
+    status = 503;
+  } else if (/queue is full/i.test(message)) {
+    status = 429;
+  } else {
+    status = 500;
+  }
+  sendJson(response, status, { error: { message, type } }, extraHeaders);
+}
+
+function scheduleConnectionTeardown(
+  request: IncomingMessage | undefined,
+  response: ServerResponse,
+  extraHeaders: Record<string, string>,
+): void {
+  if (!request || request.complete) {
+    extraHeaders.Connection = 'close';
+    return;
+  }
+  request.resume();
+  response.once('finish', () => {
+    const socket = request.socket;
+    if (!socket || socket.destroyed) {
+      return;
+    }
+    const closeTimer = setTimeout(() => {
+      if (!socket.destroyed) {
+        socket.destroy();
+      }
+    }, 50);
+    closeTimer.unref();
+    const stopTimer = () => clearTimeout(closeTimer);
+    socket.once('close', stopTimer);
+    request.once('end', () => {
+      stopTimer();
+      if (!socket.destroyed) {
+        socket.end();
+      }
+    });
   });
 }

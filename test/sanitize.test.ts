@@ -1,0 +1,61 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { redactSensitiveText, sanitizePublicErrorMessage } from '../src/sanitize.js';
+
+test('redactSensitiveText scrubs tokens, headers, JWTs, API keys, and control escapes', () => {
+  const secret = 'local-secret-token-value';
+  const raw =
+    '\x1B[31mError\x1B[0m Authorization: Bearer super-secret-123\n' +
+    'jwt=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature123456 ' +
+    'openai=sk-1234567890abcdef123456 github=ghp_1234567890123456789012 local=' +
+    secret;
+
+  const redacted = redactSensitiveText(raw, [secret]);
+  assert.doesNotMatch(redacted, /\x1B/);
+  assert.doesNotMatch(redacted, /super-secret-123/);
+  assert.doesNotMatch(redacted, /eyJhbGciOi/);
+  assert.doesNotMatch(redacted, /sk-1234567890/);
+  assert.doesNotMatch(redacted, /ghp_1234567890/);
+  assert.equal(redacted.includes(secret), false);
+  assert.match(redacted, /Authorization: \[REDACTED\]/);
+  assert.match(redacted, /\[REDACTED\]/);
+
+  const multiline = redactSensitiveText('line1\nline2\tBearer secret123', [], {
+    preserveNewlines: true,
+  });
+  assert.equal(multiline, 'line1\nline2\tBearer [REDACTED]');
+});
+
+test('sanitizePublicErrorMessage masks OS errors, paths, and stack traces while keeping safe messages', () => {
+  const enoent = Object.assign(
+    new Error("ENOENT: no such file or directory, open 'C:\\Users\\alice\\data\\token.txt'"),
+    { code: 'ENOENT', syscall: 'open' },
+  );
+  assert.equal(sanitizePublicErrorMessage(enoent), 'Internal server error');
+
+  const eacces = Object.assign(new Error('Permission denied /home/alice/secret'), {
+    code: 'EACCES',
+  });
+  assert.equal(sanitizePublicErrorMessage(eacces), 'Internal server error');
+
+  const pathAndStack = new Error(
+    'Failed reading C:\\Users\\alice\\secret.txt and /home/alice/key and \\\\fileserver\\share\\doc\n    at Object.<anonymous> (C:\\repo\\src\\main.ts:10:5)',
+  );
+  const cleaned = sanitizePublicErrorMessage(pathAndStack, ['local-secret']);
+  assert.doesNotMatch(cleaned, /alice|fileserver|main\.ts|at Object/);
+  assert.match(cleaned, /\[path\]/);
+
+  const urlError = new Error('Reachable at https://example.com/v1 not local-secret');
+  const cleanedUrl = sanitizePublicErrorMessage(urlError, ['local-secret']);
+  assert.match(cleanedUrl, /https:\/\/example\.com\/v1/);
+  assert.equal(cleanedUrl.includes('local-secret'), false);
+
+  for (const safe of [
+    'synthetic generation failure',
+    'Codex generation timed out',
+    'Generation queue is full',
+    'Run npm run codex:login before using Codex Bridge',
+  ]) {
+    assert.equal(sanitizePublicErrorMessage(new Error(safe)), safe);
+  }
+});

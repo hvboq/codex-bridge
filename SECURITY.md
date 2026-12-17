@@ -32,6 +32,10 @@ All messages, instructions, translation text, context, glossary values, metadata
 - final-answer-only streaming;
 - translation structured-output and placeholder validation;
 - bounded request, queue, concurrency, batch, and timeout limits;
+- strict HTTP `413 Payload Too Large` body-limit enforcement and body-read timeouts;
+- loopback `Host`, `Origin`, and `Sec-Fetch-Site` validation against DNS rebinding and cross-site browser requests, with no permissive CORS headers;
+- allowlisted child-process environment variables and isolated `runtime/` working directory for Codex App Server subprocesses;
+- redaction of bearer tokens, API keys, JWTs, local filesystem paths, OS error internals, and stack frames from HTTP/SSE errors, `/health`, and logs;
 - turn interruption and unsubscribe cleanup after aborts and failures.
 
 ## Local API authentication

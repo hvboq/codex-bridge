@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   appServerStartupTimeoutMs,
   assertReasoningEffortSupported,
+  buildCodexChildEnv,
   CodexAppServerClient,
   collectGpt56ModelCatalog,
   ModelUnavailableError,
@@ -276,6 +277,24 @@ test('passes request instructions and reasoning to the correct App Server fields
     threadStart?.params.effort,
     undefined,
   );
+  assert.equal(threadStart?.params.approvalPolicy, 'never');
+  assert.equal(threadStart?.params.sandbox, 'read-only');
+  assert.equal(threadStart?.params.ephemeral, true);
+  assert.equal(threadStart?.params.cwd, process.cwd());
+  const threadConfig = threadStart?.params.config as {
+    web_search?: unknown;
+    mcp_servers?: unknown;
+    features?: Record<string, unknown>;
+  };
+  assert.equal(threadConfig.web_search, 'disabled');
+  assert.deepEqual(threadConfig.mcp_servers, {});
+  assert.ok(Object.keys(threadConfig.features ?? {}).length >= 14);
+  assert.ok(Object.values(threadConfig.features ?? {}).every((value) => value === false));
+  assert.equal(turnStart?.params.approvalPolicy, 'never');
+  assert.deepEqual(turnStart?.params.sandboxPolicy, {
+    type: 'readOnly',
+    networkAccess: false,
+  });
 
   calls.length = 0;
   await client.runText(
@@ -383,6 +402,88 @@ test('does not mark a request ready when sanitized history injection fails', asy
 test('allows slow App Server startup to use the configured request timeout', () => {
   assert.equal(appServerStartupTimeoutMs(10_000), 20_000);
   assert.equal(appServerStartupTimeoutMs(180_000), 180_000);
+});
+
+test('buildCodexChildEnv strips unrelated secrets and preserves allowed runtime variables', () => {
+  const childEnv = buildCodexChildEnv({
+    Path: 'C:\\Windows\\System32',
+    SystemRoot: 'C:\\Windows',
+    USERPROFILE: 'C:\\Users\\alice',
+    HOME: '/home/alice',
+    HTTPS_PROXY: 'http://127.0.0.1:8080',
+    CODEX_HOME: 'C:\\Users\\alice\\.codex',
+    CODEX_BRIDGE_TOKEN: 'secret-bridge-token',
+    CODEX_TRANSLATOR_TOKEN: 'secret-legacy-token',
+    OPENAI_API_KEY: 'sk-secret',
+    AWS_SECRET_ACCESS_KEY: 'aws-secret',
+    GH_TOKEN: 'ghp_secret',
+    GITHUB_TOKEN: 'ghp_secret_2',
+    NODE_OPTIONS: '--require evil.js',
+    UNRELATED_SECRET: 'must-not-leak',
+  });
+
+  assert.equal(childEnv.Path, 'C:\\Windows\\System32');
+  assert.equal(childEnv.SystemRoot, 'C:\\Windows');
+  assert.equal(childEnv.USERPROFILE, 'C:\\Users\\alice');
+  assert.equal(childEnv.HOME, '/home/alice');
+  assert.equal(childEnv.HTTPS_PROXY, 'http://127.0.0.1:8080');
+  assert.equal(childEnv.CODEX_HOME, 'C:\\Users\\alice\\.codex');
+  assert.equal(childEnv.CODEX_INTERNAL_ORIGINATOR_OVERRIDE, 'codex_bridge');
+
+  for (const forbidden of [
+    'CODEX_BRIDGE_TOKEN',
+    'CODEX_TRANSLATOR_TOKEN',
+    'OPENAI_API_KEY',
+    'AWS_SECRET_ACCESS_KEY',
+    'GH_TOKEN',
+    'GITHUB_TOKEN',
+    'NODE_OPTIONS',
+    'UNRELATED_SECRET',
+  ]) {
+    assert.equal(childEnv[forbidden], undefined, forbidden + ' must not be inherited');
+  }
+});
+
+test('declines all App Server approval/elicitation/tool-input requests and rejects unknown methods', () => {
+  const client = new CodexAppServerClient(clientConfig(), () => undefined);
+  const sent: Array<Record<string, unknown>> = [];
+  const internals = client as unknown as {
+    send(message: Record<string, unknown>): void;
+    handleServerRequest(message: { id: number; method: string }): void;
+  };
+  internals.send = (message) => {
+    sent.push(message);
+  };
+
+  internals.handleServerRequest({ id: 1, method: 'item/commandExecution/requestApproval' });
+  internals.handleServerRequest({ id: 2, method: 'item/permissions/requestApproval' });
+  internals.handleServerRequest({ id: 3, method: 'mcpServer/elicitation/request' });
+  internals.handleServerRequest({ id: 4, method: 'item/tool/requestUserInput' });
+  internals.handleServerRequest({ id: 5, method: 'unknown/serverMethod' });
+
+  assert.deepEqual(sent, [
+    { id: 1, result: { decision: 'decline' } },
+    { id: 2, result: { permissions: [], scope: 'turn' } },
+    { id: 3, result: { action: 'decline', content: null } },
+    { id: 4, result: { answers: {} } },
+    { id: 5, error: { code: -32601, message: 'Client does not support unknown/serverMethod' } },
+  ]);
+});
+
+test('sanitizes getStatus errors when App Server startup fails', async () => {
+  const client = new CodexAppServerClient(clientConfig(), () => undefined);
+  const internals = client as unknown as {
+    ensureStarted(): Promise<void>;
+  };
+  internals.ensureStarted = async () => {
+    throw new Error('Failed with Bearer secret-abc at C:\\Users\\alice\\.codex\\auth.json');
+  };
+
+  const status = await client.getStatus();
+  assert.equal(status.ready, false);
+  assert.doesNotMatch(status.error ?? '', /secret-abc|alice|auth\.json/);
+  assert.match(status.error ?? '', /\[REDACTED\]/);
+  assert.match(status.error ?? '', /\[path\]/);
 });
 
 function clientConfig(overrides: Partial<AppConfig> = {}): AppConfig {

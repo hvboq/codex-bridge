@@ -76,7 +76,9 @@ export function loadConfig(): AppConfig {
   const dataDirectory = path.resolve(
     envValue('CODEX_BRIDGE_DATA_DIR', 'CODEX_TRANSLATOR_DATA_DIR') ?? path.join(root, 'data'),
   );
-  const host = envValue('CODEX_BRIDGE_HOST', 'CODEX_TRANSLATOR_HOST') ?? '127.0.0.1';
+  const host = (envValue('CODEX_BRIDGE_HOST', 'CODEX_TRANSLATOR_HOST') ?? '127.0.0.1')
+    .trim()
+    .toLowerCase();
   assertLoopback(host);
 
   return {

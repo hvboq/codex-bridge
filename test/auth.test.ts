@@ -1,0 +1,82 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { loadLocalAuth, tokenMatches } from '../src/auth.js';
+
+const TOKEN_ENV_NAMES = ['CODEX_BRIDGE_TOKEN', 'CODEX_TRANSLATOR_TOKEN'] as const;
+
+test('tokenMatches rejects empty tokens, malformed schemes, and mismatches', () => {
+  assert.equal(tokenMatches(null, undefined), true);
+  assert.equal(tokenMatches(null, 'anything'), true);
+
+  assert.equal(tokenMatches('', 'Bearer '), false);
+  assert.equal(tokenMatches('', 'Bearer a'), false);
+  assert.equal(tokenMatches('local-secret', undefined), false);
+  assert.equal(tokenMatches('local-secret', ''), false);
+  assert.equal(tokenMatches('local-secret', 'Bearer '), false);
+  assert.equal(tokenMatches('local-secret', 'Bearer'), false);
+  assert.equal(tokenMatches('local-secret', 'Basic local-secret'), false);
+  assert.equal(tokenMatches('local-secret', 'Bearer  local-secret'), false);
+  assert.equal(tokenMatches('local-secret', 'Bearer local-secret '), false);
+  assert.equal(tokenMatches('local-secret', 'Bearer wrong'), false);
+  assert.equal(tokenMatches('local-secret', 'Bearer local-secret-extra'), false);
+
+  assert.equal(tokenMatches('local-secret', 'Bearer local-secret'), true);
+  assert.equal(tokenMatches('local-secret', 'bearer local-secret'), true);
+});
+
+test('loadLocalAuth manages token creation, validation, concurrency, and env control chars', async (context) => {
+  const saved = new Map<string, string | undefined>(
+    TOKEN_ENV_NAMES.map((name) => [name, process.env[name]]),
+  );
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'codex-bridge-auth-test-'));
+  context.after(async () => {
+    for (const [name, value] of saved) {
+      if (value === undefined) {
+        delete process.env[name];
+      } else {
+        process.env[name] = value;
+      }
+    }
+    await rm(directory, { recursive: true, force: true });
+  });
+
+  for (const name of TOKEN_ENV_NAMES) {
+    delete process.env[name];
+  }
+
+  const tokenFile = path.join(directory, 'token.txt');
+  const [first, second] = await Promise.all([
+    loadLocalAuth(tokenFile, false),
+    loadLocalAuth(tokenFile, false),
+  ]);
+  assert.equal(first.token, second.token);
+  assert.ok(first.token && first.token.length >= 64);
+  assert.equal([first.created, second.created].filter(Boolean).length, 1);
+  assert.equal((await readFile(tokenFile, 'utf8')).trim(), first.token);
+
+  const reused = await loadLocalAuth(tokenFile, false);
+  assert.equal(reused.created, false);
+  assert.equal(reused.token, first.token);
+
+  const shortFile = path.join(directory, 'short.txt');
+  await writeFile(shortFile, 'too-short\n', 'utf8');
+  await assert.rejects(loadLocalAuth(shortFile, false), /Local token file is invalid/);
+
+  const noAuth = await loadLocalAuth(shortFile, true);
+  assert.equal(noAuth.token, null);
+  assert.equal(noAuth.created, false);
+
+  process.env.CODEX_BRIDGE_TOKEN = 'invalid\ntoken';
+  await assert.rejects(loadLocalAuth(tokenFile, false), /control characters/);
+
+  process.env.CODEX_BRIDGE_TOKEN = 'invalid\rtoken';
+  await assert.rejects(loadLocalAuth(tokenFile, false), /control characters/);
+
+  process.env.CODEX_BRIDGE_TOKEN = '  custom-env-token-value-with-enough-length  ';
+  const fromEnv = await loadLocalAuth(tokenFile, false);
+  assert.equal(fromEnv.token, 'custom-env-token-value-with-enough-length');
+  assert.equal(fromEnv.created, false);
+});

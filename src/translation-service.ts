@@ -132,9 +132,15 @@ export class TranslationService {
       optionalString(request.target_lang, 'target_lang'),
       this.config.defaultTarget,
     );
-    const context = normalizeContext(request.context);
-    const glossary = normalizeGlossary(request.glossary);
+    if (source.length > 64 || target.length > 64) {
+      throw new InputError('source and target language must be at most 64 characters');
+    }
+    const context = normalizeContext(request.context, this.config.maxTextChars);
+    const glossary = normalizeGlossary(request.glossary, this.config.maxTextChars);
     const style = optionalString(request.style, 'style')?.trim() || 'natural game dialogue';
+    if (style.length > 256) {
+      throw new InputError('style must be at most 256 characters');
+    }
     const requestedModel = normalizeRequestedModel(request.model);
 
     const totalChars = texts.reduce((sum, text) => sum + text.length, 0);
@@ -193,6 +199,11 @@ export class TranslationService {
         translationSchema(items.length),
         { id: first.model, model: first.runtimeModel },
       );
+      const batchInputChars = items.reduce((sum, item) => sum + item.text.length, 0);
+      const maxOutputChars = Math.max(this.config.maxTextChars * 4, batchInputChars * 4 + 256);
+      if (response.length > maxOutputChars) {
+        throw new Error('Codex output exceeded the configured safety limit');
+      }
       const parsed = parseObject(response);
       const outputs = validateStringArray(parsed.translations, items.length, 'translations');
       return outputs.map((output, index) =>
@@ -246,7 +257,7 @@ function normalizeRequestedModel(value: unknown): string | undefined {
   return model;
 }
 
-function normalizeContext(value: unknown): string[] {
+function normalizeContext(value: unknown, maxTextChars: number): string[] {
   if (value === undefined) {
     return [];
   }
@@ -254,10 +265,15 @@ function normalizeContext(value: unknown): string[] {
   if (context.some((entry) => typeof entry !== 'string')) {
     throw new InputError('context must contain only strings');
   }
-  return (context as string[]).slice(-20);
+  const sliced = (context as string[]).slice(-20);
+  const totalChars = sliced.reduce((sum, entry) => sum + entry.length, 0);
+  if (totalChars > maxTextChars) {
+    throw new InputError('context exceeds the configured character limit');
+  }
+  return sliced;
 }
 
-function normalizeGlossary(value: unknown): Record<string, string> {
+function normalizeGlossary(value: unknown, maxTextChars: number): Record<string, string> {
   if (value === undefined) {
     return {};
   }
@@ -265,8 +281,18 @@ function normalizeGlossary(value: unknown): Record<string, string> {
     throw new InputError('glossary must be an object');
   }
   const entries = Object.entries(value as Record<string, unknown>);
-  if (entries.some(([, translated]) => typeof translated !== 'string')) {
-    throw new InputError('glossary values must be strings');
+  if (entries.length > 200) {
+    throw new InputError('glossary supports at most 200 entries');
+  }
+  let totalChars = 0;
+  for (const [term, translated] of entries) {
+    if (typeof translated !== 'string') {
+      throw new InputError('glossary values must be strings');
+    }
+    totalChars += term.length + translated.length;
+    if (totalChars > maxTextChars) {
+      throw new InputError('glossary exceeds the configured character limit');
+    }
   }
   return Object.fromEntries(entries.sort(([a], [b]) => a.localeCompare(b))) as Record<string, string>;
 }
