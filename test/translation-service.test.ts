@@ -339,6 +339,43 @@ test('preserves new cache writes after recovering from a truncated final line', 
   assert.equal(reloaded.get('second'), 'two');
 });
 
+test('does not corrupt normal percentage phrases while preserving printf format tokens', () => {
+  const plainPercentages = [
+    'Critical hit rate +50% damage',
+    '100% HP restored',
+    '50% off today!',
+    'You have a 10% chance to win',
+    '20% + 10% bonus',
+    '10%-20% bonus',
+  ];
+  for (const text of plainPercentages) {
+    const protectedText = protectPlaceholders(text);
+    assert.deepEqual(protectedText.placeholders, [], text);
+    assert.equal(protectedText.text, text, text);
+  }
+
+  const escapedPercent = protectPlaceholders('Progress: 100%%');
+  assert.deepEqual(
+    escapedPercent.placeholders.map((placeholder) => placeholder.value),
+    ['%%'],
+  );
+  assert.equal(
+    restorePlaceholders(escapedPercent.text, escapedPercent.placeholders),
+    'Progress: 100%%',
+  );
+
+  const printfLine = "HP: %03d / %+05.2f / %-5.2f / %1$s / %1$'d";
+  const protectedPrintf = protectPlaceholders(printfLine);
+  assert.deepEqual(
+    protectedPrintf.placeholders.map((placeholder) => placeholder.value),
+    ['%03d', '%+05.2f', '%-5.2f', '%1$s', "%1$'d"],
+  );
+  assert.equal(
+    restorePlaceholders(protectedPrintf.text, protectedPrintf.placeholders),
+    printfLine,
+  );
+});
+
 function testConfig(directory: string): AppConfig {
   return {
     host: '127.0.0.1',

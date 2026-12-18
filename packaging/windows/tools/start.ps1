@@ -26,7 +26,13 @@ foreach ($required in @($node, $codex, $application)) {
     }
 }
 
-& $node $codex login status *> $null
+$previousErrorAction = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+try {
+    & $node $codex login status *> $null
+} finally {
+    $ErrorActionPreference = $previousErrorAction
+}
 if ($LASTEXITCODE -ne 0) {
     Write-Host "Codex 로그인이 필요합니다. 브라우저 로그인 창을 엽니다." -ForegroundColor Yellow
     Write-Host "A Codex login is required. Opening the browser sign-in flow."

@@ -11,7 +11,7 @@ export interface ProtectedText {
 }
 
 const PLACEHOLDER_PATTERN =
-  /<\/?[A-Za-z][^<>\r\n]*>|%(?:\d{1,6}\$)?[-+#0 ']*(?:[1-9]\d*)?(?:\.\d+)?[A-Za-z%]|\{[\dA-Za-z_][^{}\r\n]*\}|\\(?:[nrt]|x[0-9A-Fa-f]{2}|u[0-9A-Fa-f]{4})|\[\/?[A-Za-z][^\[\]\r\n]*\]/g;
+  /<\/?[A-Za-z][^<>\r\n]*>|%(?:%|(?:\d{1,6}\$)?[-+#0']*(?:[1-9]\d*)?(?:\.\d+)?[A-Za-z])|\{[\dA-Za-z_][^{}\r\n]*\}|\\(?:[nrt]|x[0-9A-Fa-f]{2}|u[0-9A-Fa-f]{4})|\[\/?[A-Za-z][^\[\]\r\n]*\]/g;
 
 export function protectPlaceholders(input: string, namespace = ''): ProtectedText {
   let salt = createHash('sha256')

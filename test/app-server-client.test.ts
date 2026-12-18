@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import {
   appServerStartupTimeoutMs,
@@ -800,6 +803,191 @@ test('ignores non-object JSON-RPC lines and normalizes invalid notification para
     harness.handleLine(JSON.stringify({ method: 'turn/started', params: 'invalid' }));
     harness.handleLine(JSON.stringify({ method: 'turn/started', params: [] }));
   });
+});
+
+test('stop cancels in-flight startup without spawning an orphaned child or overwriting status', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'codex-bridge-stop-race-'));
+  const client = new CodexAppServerClient(
+    clientConfig({ dataDirectory: dir, runtimeDirectory: path.join(dir, 'runtime') }),
+    () => undefined,
+  );
+  try {
+    const statusPromise = client.getStatus();
+    await client.stop();
+    await new Promise<void>((resolve) => setTimeout(resolve, 150));
+    assert.equal((client as unknown as { child: unknown }).child, null);
+    const status = await statusPromise;
+    assert.equal(status.ready, false);
+  } finally {
+    await client.stop();
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
+
+  const refreshClient = new CodexAppServerClient(clientConfig(), () => undefined);
+  let resolveAccountRead!: (value: unknown) => void;
+  let accountReadStarted!: () => void;
+  const accountReadPending = new Promise<void>((resolve) => {
+    accountReadStarted = resolve;
+  });
+  const stubChild = { killed: false, kill() { this.killed = true; } };
+  const harness = refreshClient as unknown as {
+    child: unknown;
+    status: { ready: boolean; authMode: string | null; planType: string | null; error?: string };
+    request(method: string, params: Record<string, unknown>, timeoutMs: number): Promise<unknown>;
+  };
+  harness.child = stubChild;
+  harness.status = { ready: false, authMode: null, planType: null, error: 'Not authenticated' };
+  harness.request = (method) => {
+    if (method === 'account/read') {
+      accountReadStarted();
+      return new Promise((resolve) => {
+        resolveAccountRead = resolve;
+      });
+    }
+    return Promise.resolve({});
+  };
+
+  const pendingStatus = refreshClient.getStatus();
+  await accountReadPending;
+  await refreshClient.stop();
+  resolveAccountRead({ account: { type: 'chatgpt', planType: 'plus' }, requiresOpenaiAuth: true });
+  const stoppedStatus = await pendingStatus;
+  assert.equal(stoppedStatus.ready, false);
+  assert.equal(harness.status.ready, false);
+});
+
+test('handles malformed turn/completed items safely and streams snake_case agent_message deltas', async () => {
+  const client = new CodexAppServerClient(clientConfig(), () => undefined);
+  const harness = client as unknown as {
+    handleLine(line: string): void;
+    waitForTurn(threadId: string, options: { onDelta?: (delta: string) => void }): Promise<{
+      content: string;
+      usage: unknown;
+    }>;
+  };
+
+  try {
+    const malformedResult = harness.waitForTurn('thread-malformed-items', {});
+    void malformedResult.catch(() => undefined);
+    harness.handleLine(
+      JSON.stringify({
+        method: 'item/completed',
+        params: {
+          threadId: 'thread-malformed-items',
+          item: { type: 'agentMessage', phase: 'final_answer', text: 'from-item-completed' },
+        },
+      }),
+    );
+    assert.doesNotThrow(() => {
+      harness.handleLine(
+        JSON.stringify({
+          method: 'turn/completed',
+          params: {
+            threadId: 'thread-malformed-items',
+            turn: { status: 'completed', items: 'not-an-array' },
+          },
+        }),
+      );
+    });
+    assert.equal((await malformedResult).content, 'from-item-completed');
+
+    const nullItemResult = harness.waitForTurn('thread-null-item', {});
+    void nullItemResult.catch(() => undefined);
+    assert.doesNotThrow(() => {
+      harness.handleLine(
+        JSON.stringify({
+          method: 'turn/completed',
+          params: {
+            threadId: 'thread-null-item',
+            turn: {
+              status: 'completed',
+              items: [null, 42, { type: 'agentMessage', phase: 'final_answer', text: 'survived' }],
+            },
+          },
+        }),
+      );
+    });
+    assert.equal((await nullItemResult).content, 'survived');
+
+    const deltas: string[] = [];
+    const snakeResult = harness.waitForTurn('thread-snake', {
+      onDelta: (delta) => deltas.push(delta),
+    });
+    void snakeResult.catch(() => undefined);
+    harness.handleLine(
+      JSON.stringify({
+        method: 'item/started',
+        params: {
+          threadId: 'thread-snake',
+          item: { type: 'agent_message', id: 'msg-snake', phase: 'final_answer' },
+        },
+      }),
+    );
+    harness.handleLine(
+      JSON.stringify({
+        method: 'item/agentMessage/delta',
+        params: { threadId: 'thread-snake', itemId: 'msg-snake', delta: 'hello' },
+      }),
+    );
+    harness.handleLine(
+      JSON.stringify({
+        method: 'turn/completed',
+        params: {
+          threadId: 'thread-snake',
+          turn: {
+            status: 'completed',
+            items: [{ type: 'agent_message', phase: 'final_answer', text: 'hello' }],
+          },
+        },
+      }),
+    );
+    assert.deepEqual(deltas, ['hello']);
+    assert.equal((await snakeResult).content, 'hello');
+  } finally {
+    await client.stop();
+  }
+});
+
+test('refreshes unauthenticated status on subsequent getStatus and listModels calls', async () => {
+  const client = new CodexAppServerClient(clientConfig(), () => undefined);
+  const harness = client as unknown as {
+    child: unknown;
+    status: { ready: boolean; authMode: string | null; planType: string | null; error?: string };
+    request(method: string, params: Record<string, unknown>, timeoutMs: number): Promise<unknown>;
+  };
+  const stubChild = { killed: false, kill() { this.killed = true; } };
+  harness.child = stubChild;
+  harness.status = {
+    ready: false,
+    authMode: null,
+    planType: null,
+    error: 'Run npm run codex:login before using Codex Bridge',
+  };
+  harness.request = async (method) => {
+    if (method === 'account/read') {
+      return { account: { type: 'chatgpt', planType: 'plus' }, requiresOpenaiAuth: true };
+    }
+    if (method === 'model/list') {
+      return { data: [RAW_MODELS[0]] };
+    }
+    return {};
+  };
+
+  assert.deepEqual(await client.getStatus(), {
+    ready: true,
+    authMode: 'chatgpt',
+    planType: 'plus',
+    error: undefined,
+  });
+
+  harness.status = {
+    ready: false,
+    authMode: null,
+    planType: null,
+    error: 'Run npm run codex:login before using Codex Bridge',
+  };
+  const models = await client.listModels();
+  assert.deepEqual(models.map((entry) => entry.id), ['gpt-5.6-sol']);
 });
 
 function clientConfig(overrides: Partial<AppConfig> = {}): AppConfig {

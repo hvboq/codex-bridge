@@ -130,7 +130,18 @@ Copy-Item -LiteralPath (Join-Path $root "LICENSE") -Destination $packageRoot
 Copy-Item -LiteralPath (Join-Path $root "THIRD_PARTY_NOTICES.md") -Destination $packageRoot
 Copy-Item -LiteralPath (Join-Path $root "third_party_licenses\openai-codex-Apache-2.0.txt") -Destination (Join-Path $licenseRoot "OpenAI-Codex-Apache-2.0.txt")
 
-$commit = (& git rev-parse HEAD 2>$null).Trim()
+$previousErrorAction = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+try {
+    $commitOutput = & git rev-parse HEAD 2>$null
+} finally {
+    $ErrorActionPreference = $previousErrorAction
+}
+$commit = if ($LASTEXITCODE -eq 0 -and $commitOutput) {
+    (@($commitOutput) -join "`n").Trim()
+} else {
+    ""
+}
 $manifest = [ordered]@{
     name = "Codex Bridge"
     version = $releaseVersion
@@ -145,8 +156,9 @@ $manifest | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $packageRoot "R
 $bundledNode = Join-Path $runtimeRoot "node.exe"
 $bundledCodex = Join-Path $appRoot "node_modules\@openai\codex\bin\codex.js"
 $codexVersionOutput = & $bundledNode $bundledCodex --version
-if ($LASTEXITCODE -ne 0 -or $codexVersionOutput -notmatch [regex]::Escape([string]$packageJson.dependencies."@openai/codex")) {
-    throw "Bundled Codex runtime verification failed: $codexVersionOutput"
+$codexVersionText = (@($codexVersionOutput) -join "`n").Trim()
+if ($LASTEXITCODE -ne 0 -or $codexVersionText -notmatch [regex]::Escape([string]$packageJson.dependencies."@openai/codex")) {
+    throw "Bundled Codex runtime verification failed: $codexVersionText"
 }
 Push-Location -LiteralPath $packageRoot
 try {

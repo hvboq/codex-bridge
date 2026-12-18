@@ -26,6 +26,12 @@ function envValue(name: string, legacyName: string): string | undefined {
   return process.env[name] ?? process.env[legacyName];
 }
 
+function stringEnv(name: string, legacyName: string, fallback: string): string {
+  const raw = envValue(name, legacyName);
+  const trimmed = raw?.trim();
+  return trimmed ? trimmed : fallback;
+}
+
 function integerEnv(
   name: string,
   legacyName: string,
@@ -46,16 +52,18 @@ function integerEnv(
 
 function booleanEnv(name: string, legacyName: string, fallback = false): boolean {
   const raw = envValue(name, legacyName);
-  if (raw === undefined) {
+  if (raw === undefined || raw.trim() === '') {
     return fallback;
   }
   return ['1', 'true', 'yes', 'on'].includes(raw.trim().toLowerCase());
 }
 
 function effortEnv(): AppConfig['reasoningEffort'] {
-  const value = (
-    envValue('CODEX_BRIDGE_REASONING_EFFORT', 'CODEX_TRANSLATOR_REASONING_EFFORT') ?? 'low'
-  ).trim().toLowerCase();
+  const value = stringEnv(
+    'CODEX_BRIDGE_REASONING_EFFORT',
+    'CODEX_TRANSLATOR_REASONING_EFFORT',
+    'low',
+  ).toLowerCase();
   if (!['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'].includes(value)) {
     throw new Error('CODEX_BRIDGE_REASONING_EFFORT is invalid');
   }
@@ -72,13 +80,13 @@ function assertLoopback(host: string): string {
 
 export function loadConfig(): AppConfig {
   const root = path.resolve(
-    envValue('CODEX_BRIDGE_HOME', 'CODEX_TRANSLATOR_HOME') ?? process.cwd(),
+    stringEnv('CODEX_BRIDGE_HOME', 'CODEX_TRANSLATOR_HOME', process.cwd()),
   );
   const dataDirectory = path.resolve(
-    envValue('CODEX_BRIDGE_DATA_DIR', 'CODEX_TRANSLATOR_DATA_DIR') ?? path.join(root, 'data'),
+    stringEnv('CODEX_BRIDGE_DATA_DIR', 'CODEX_TRANSLATOR_DATA_DIR', path.join(root, 'data')),
   );
   const host = assertLoopback(
-    envValue('CODEX_BRIDGE_HOST', 'CODEX_TRANSLATOR_HOST') ?? '127.0.0.1',
+    stringEnv('CODEX_BRIDGE_HOST', 'CODEX_TRANSLATOR_HOST', '127.0.0.1'),
   );
 
   return {
@@ -145,7 +153,7 @@ export function loadConfig(): AppConfig {
       'CODEX_TRANSLATOR_PERSIST_CACHE',
       true,
     ),
-    defaultSource: envValue('CODEX_BRIDGE_SOURCE', 'CODEX_TRANSLATOR_SOURCE') ?? 'auto',
-    defaultTarget: envValue('CODEX_BRIDGE_TARGET', 'CODEX_TRANSLATOR_TARGET') ?? 'ko',
+    defaultSource: stringEnv('CODEX_BRIDGE_SOURCE', 'CODEX_TRANSLATOR_SOURCE', 'auto'),
+    defaultTarget: stringEnv('CODEX_BRIDGE_TARGET', 'CODEX_TRANSLATOR_TARGET', 'ko'),
   };
 }
