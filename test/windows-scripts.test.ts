@@ -131,6 +131,18 @@ test(
       path.join(REPO_ROOT, 'packaging', 'windows', 'tools', 'login.ps1'),
       path.join(REPO_ROOT, 'packaging', 'windows', 'tools', 'copy-local-token.ps1'),
     ];
+    for (const file of scriptFiles) {
+      const bytes = await readFile(file);
+      const hasNonAscii = bytes.some((byte) => byte > 0x7f);
+      if (hasNonAscii) {
+        const hasUtf8Bom =
+          bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf;
+        assert.ok(
+          hasUtf8Bom,
+          `${file} contains non-ASCII characters and must include a UTF-8 BOM for PowerShell 5.1`,
+        );
+      }
+    }
     const astCheck = [
       '$ErrorActionPreference = "Stop"',
       ...scriptFiles.map((file) => {
@@ -138,7 +150,7 @@ test(
         return [
           `$tokens = $null; $errors = $null`,
           `[void][System.Management.Automation.Language.Parser]::ParseFile('${escaped}', [ref]$tokens, [ref]$errors)`,
-          `if ($errors.Count -gt 0) { throw "Parse error in ${escaped}" }`,
+          `if ($errors.Count -gt 0) { throw "Parse error in ${escaped}: $($errors[0].Message)" }`,
         ].join('\n');
       }),
     ].join('\n');
