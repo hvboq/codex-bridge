@@ -174,6 +174,7 @@ export class CodexAppServerClient implements StructuredRunner {
   private child: ChildProcessWithoutNullStreams | null = null;
   private lineReader: readline.Interface | null = null;
   private startPromise: Promise<void> | null = null;
+  private startupEpoch = 0;
   private nextId = 1;
   private readonly pending = new Map<number, PendingRequest>();
   private readonly turns = new Map<string, TurnWaiter>();
@@ -190,6 +191,9 @@ export class CodexAppServerClient implements StructuredRunner {
   async getStatus(): Promise<AppStatus> {
     try {
       await this.ensureStarted();
+      if (!this.status.ready && this.child) {
+        await this.refreshAccountStatus();
+      }
       return { ...this.status };
     } catch (error) {
       return {
@@ -203,6 +207,9 @@ export class CodexAppServerClient implements StructuredRunner {
 
   async listModels(): Promise<CodexModel[]> {
     await this.ensureStarted();
+    if (!this.status.ready && this.child) {
+      await this.refreshAccountStatus();
+    }
     if (!this.status.ready) {
       throw new Error(this.status.error ?? 'Codex is not authenticated');
     }
@@ -397,6 +404,7 @@ export class CodexAppServerClient implements StructuredRunner {
 
   async stop(): Promise<void> {
     this.stopping = true;
+    this.startupEpoch += 1;
     this.lineReader?.close();
     this.lineReader = null;
     if (this.child && !this.child.killed) {
@@ -434,7 +442,8 @@ export class CodexAppServerClient implements StructuredRunner {
     if (this.startPromise) {
       return this.startPromise;
     }
-    const starting = this.startInternal();
+    const epoch = ++this.startupEpoch;
+    const starting = this.startInternal(epoch);
     this.startPromise = starting;
     try {
       await starting;
@@ -464,9 +473,13 @@ export class CodexAppServerClient implements StructuredRunner {
     }
   }
 
-  private async startInternal(): Promise<void> {
+  private async startInternal(epoch = this.startupEpoch): Promise<void> {
     this.stopping = false;
+    const isAborted = () => this.stopping || this.startupEpoch !== epoch;
     await mkdir(this.config.runtimeDirectory, { recursive: true });
+    if (isAborted()) {
+      throw new Error('Codex app-server stopped');
+    }
     const require = createRequire(import.meta.url);
     const launcher = require.resolve('@openai/codex/bin/codex.js');
     const child = spawn(process.execPath, [launcher, 'app-server', '--listen', 'stdio://'], {
@@ -509,12 +522,30 @@ export class CodexAppServerClient implements StructuredRunner {
       },
       startupTimeoutMs,
     );
+    if (isAborted() || this.child !== child) {
+      throw new Error('Codex app-server stopped');
+    }
     this.notify('initialized', {});
 
-    const account = await this.requestRaw<{
+    await this.refreshAccountStatus(startupTimeoutMs, child, epoch);
+  }
+
+  private async refreshAccountStatus(
+    timeoutMs = appServerStartupTimeoutMs(this.config.requestTimeoutMs),
+    expectedChild: ChildProcessWithoutNullStreams | null = this.child,
+    expectedEpoch = this.startupEpoch,
+  ): Promise<void> {
+    const account = await this.request<{
       account: { type?: string; planType?: string | null } | null;
       requiresOpenaiAuth: boolean;
-    }>('account/read', { refreshToken: false }, startupTimeoutMs);
+    }>('account/read', { refreshToken: false }, timeoutMs);
+    if (
+      this.stopping ||
+      this.startupEpoch !== expectedEpoch ||
+      (expectedChild !== null && this.child !== expectedChild)
+    ) {
+      throw new Error('Codex app-server stopped');
+    }
     const authMode = account.account?.type ?? null;
     const ready = account.requiresOpenaiAuth ? account.account !== null : true;
     this.status = {
@@ -654,7 +685,14 @@ export class CodexAppServerClient implements StructuredRunner {
         type?: string;
         phase?: string | null;
       } | undefined;
-      if (item?.type === 'agentMessage' && item.phase === 'final_answer' && item.id) {
+      if (
+        item &&
+        typeof item === 'object' &&
+        ['agentMessage', 'agent_message'].includes(item.type ?? '') &&
+        item.phase === 'final_answer' &&
+        typeof item.id === 'string' &&
+        item.id
+      ) {
         activeWaiter?.streamingItemIds.add(item.id);
       }
       return;
@@ -722,20 +760,25 @@ export class CodexAppServerClient implements StructuredRunner {
         this.rejectTurn(threadId, new Error(turn.error?.message ?? 'Codex turn ' + turn.status));
         return;
       }
-      const itemMessages = turn?.items
-        ?.filter(
-          (item) =>
-            ['agentMessage', 'agent_message'].includes(item.type ?? '') &&
-            item.phase === 'final_answer',
-        )
-        .map((item) => item.text)
-        .filter((text): text is string => typeof text === 'string');
+      const itemMessages = Array.isArray(turn?.items)
+        ? turn.items
+            .filter(
+              (item): item is { type?: string; text?: string; phase?: string | null } =>
+                Boolean(item) &&
+                typeof item === 'object' &&
+                ['agentMessage', 'agent_message'].includes(item.type ?? '') &&
+                item.phase === 'final_answer',
+            )
+            .map((item) => item.text)
+            .filter((text): text is string => typeof text === 'string')
+        : undefined;
       const finalMessage = itemMessages?.at(-1) ?? waiter.messages.at(-1);
       if (finalMessage === undefined) {
         waiter.interrupt.interruptSent = true;
         this.rejectTurn(threadId, new Error('Codex returned no final translation'));
         return;
       }
+      waiter.interrupt.interruptSent = true;
       waiter.settled = true;
       clearTimeout(waiter.timer);
       waiter.removeAbortListener?.();

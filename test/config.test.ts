@@ -7,6 +7,8 @@ import { loadConfig } from '../src/config.js';
 const MANAGED_ENV = [
   'CODEX_BRIDGE_HOME',
   'CODEX_TRANSLATOR_HOME',
+  'CODEX_BRIDGE_DATA_DIR',
+  'CODEX_TRANSLATOR_DATA_DIR',
   'CODEX_BRIDGE_HOST',
   'CODEX_TRANSLATOR_HOST',
   'CODEX_BRIDGE_NO_AUTH',
@@ -17,6 +19,12 @@ const MANAGED_ENV = [
   'CODEX_TRANSLATOR_MAX_CONCURRENCY',
   'CODEX_BRIDGE_REASONING_EFFORT',
   'CODEX_TRANSLATOR_REASONING_EFFORT',
+  'CODEX_BRIDGE_PERSIST_CACHE',
+  'CODEX_TRANSLATOR_PERSIST_CACHE',
+  'CODEX_BRIDGE_SOURCE',
+  'CODEX_TRANSLATOR_SOURCE',
+  'CODEX_BRIDGE_TARGET',
+  'CODEX_TRANSLATOR_TARGET',
 ] as const;
 
 test('prefers CODEX_BRIDGE settings and falls back to v0.1 names', () => {
@@ -89,6 +97,46 @@ test('enforces loopback-only binding even with no-auth and normalizes loopback h
         assert.throws(() => loadConfig(), /must be a loopback address/);
       }
     }
+  } finally {
+    for (const [name, value] of saved) {
+      if (value === undefined) {
+        delete process.env[name];
+      } else {
+        process.env[name] = value;
+      }
+    }
+  }
+});
+
+test('falls back to safe defaults when optional string or boolean env vars are blank', () => {
+  const saved = new Map<string, string | undefined>(
+    MANAGED_ENV.map((name) => [name, process.env[name]]),
+  );
+  try {
+    for (const name of MANAGED_ENV) {
+      delete process.env[name];
+    }
+
+    process.env.CODEX_TRANSLATOR_DATA_DIR = path.join(os.tmpdir(), 'legacy-data');
+    process.env.CODEX_TRANSLATOR_PERSIST_CACHE = 'false';
+    process.env.CODEX_TRANSLATOR_SOURCE = 'ja';
+    process.env.CODEX_TRANSLATOR_TARGET = 'en';
+
+    process.env.CODEX_BRIDGE_HOME = '   ';
+    process.env.CODEX_BRIDGE_DATA_DIR = '   ';
+    process.env.CODEX_BRIDGE_HOST = '   ';
+    process.env.CODEX_BRIDGE_REASONING_EFFORT = '   ';
+    process.env.CODEX_BRIDGE_PERSIST_CACHE = '   ';
+    process.env.CODEX_BRIDGE_SOURCE = '   ';
+    process.env.CODEX_BRIDGE_TARGET = '   ';
+
+    const config = loadConfig();
+    assert.equal(config.cachePersistent, true);
+    assert.equal(config.dataDirectory, path.join(path.resolve(process.cwd()), 'data'));
+    assert.equal(config.host, '127.0.0.1');
+    assert.equal(config.reasoningEffort, 'low');
+    assert.equal(config.defaultSource, 'auto');
+    assert.equal(config.defaultTarget, 'ko');
   } finally {
     for (const [name, value] of saved) {
       if (value === undefined) {
